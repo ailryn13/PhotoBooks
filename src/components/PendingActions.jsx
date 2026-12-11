@@ -115,6 +115,8 @@ export default function PendingActions({
             name: String(getValue(row, ['name', 'customer name', 'customer']) || '').trim(),
             phone: String(getValue(row, ['phone', 'phone number', 'mobile', 'mobile number']) || '').trim(),
             place: String(getValue(row, ['place', 'address', 'town']) || '').trim(),
+            gstin: String(getValue(row, ['gstin', 'gst no', 'gst number', 'gst']) || '').trim().toUpperCase(),
+            stateCode: String(getValue(row, ['state code', 'statecode', 'state']) || '').trim(),
           }));
         const parsedCustomers = parsedRows.filter((customer) => customer.name);
 
@@ -611,6 +613,11 @@ export default function PendingActions({
                       <td className="p-4 text-gray-400 text-xs">{index + 1}</td>
                       <td className="p-4 font-bold text-gray-900">
                         {cust.name}
+                        {cust.gstin ? (
+                          <span className="ml-1.5 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                            {cust.gstin}
+                          </span>
+                        ) : null}
                         <span className="block text-[10px] font-normal text-indigo-500">
                           {expandedCustomerId === cust.id ? 'Hide transactions' : 'View transactions'}
                         </span>
@@ -726,7 +733,9 @@ export default function PendingActions({
                                   <div key={entry.id} className="flex items-center justify-between px-4 py-3">
                                     <div>
                                       <p className="text-xs font-semibold text-gray-800">
-                                        {entry.type === 'billed' ? `Billed #${entry.reference}` : entry.reference}
+                                        {entry.type === 'billed'
+                                          ? `Billed #${entry.reference}${entry.jobNo ? ` (Job #${entry.jobNo})` : ''}`
+                                          : entry.reference}
                                       </p>
                                       <p className="text-[11px] text-gray-500">
                                         {new Date(entry.occurredAt).toLocaleString('en-IN')}

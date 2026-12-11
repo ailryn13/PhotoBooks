@@ -18,6 +18,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { rankItems } from '../utils/itemSearch';
+import { COMMON_GST_RATES, normalizeGstRate } from '../utils/gst';
 
 const isPieceUnit = (unit) => /^pieces?$/i.test(String(unit || '').trim());
 const tracksStock = (item) =>
@@ -68,7 +69,7 @@ function MetricCard({ label, value, detail, icon: Icon, tone }) {
   );
 }
 
-export default function Inventory({ items, setItems, initialTab = 'overview', onNotify }) {
+export default function Inventory({ items, setItems, defaultGstRate = 18, initialTab = 'overview', onNotify }) {
   const [activeTab, setActiveTab] = useState(initialTab);
   const [editingItem, setEditingItem] = useState(null);
   const [showForm, setShowForm] = useState(false);
@@ -130,8 +131,9 @@ export default function Inventory({ items, setItems, initialTab = 'overview', on
       name: String(form.get('name')).trim(),
       sku: String(form.get('sku')).trim().toUpperCase(),
       category: isPackage ? 'Package' : String(form.get('category')).trim() || 'General',
+      hsnCode: String(form.get('hsnCode') || '').trim().toUpperCase(),
       price: Number(form.get('price')) || 0,
-      gstRate: Number(form.get('gstRate')) || 0,
+      gstRate: normalizeGstRate(form.get('gstRate'), defaultGstRate),
       baseUnit,
       stock: stockTracked ? Number(form.get('stock')) || 0 : 0,
       minStock: stockTracked ? Math.max(0, Number(form.get('minStock')) || 0) : 0,
@@ -319,6 +321,7 @@ export default function Inventory({ items, setItems, initialTab = 'overview', on
           onDelete={(id) => setDeleteTarget(items.find((item) => item.id === id) || null)}
           onImport={handleImport}
           existingItems={items}
+          defaultGstRate={defaultGstRate}
         />
       )}
 
@@ -335,6 +338,7 @@ export default function Inventory({ items, setItems, initialTab = 'overview', on
         <ItemForm
           item={editingItem}
           items={items}
+          defaultGstRate={defaultGstRate}
           onClose={() => {
             setShowForm(false);
             setEditingItem(null);
@@ -534,7 +538,7 @@ function Overview({ items, lowStockItems, totalUnits, totalValue, onOpenTab, onR
   );
 }
 
-function InventoryManagement({ items, onAdd, onEdit, onDelete, onImport, existingItems }) {
+function InventoryManagement({ items, onAdd, onEdit, onDelete, onImport, existingItems, defaultGstRate = 18 }) {
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
   const fileInputRef = useRef(null);
@@ -554,10 +558,10 @@ function InventoryManagement({ items, onAdd, onEdit, onDelete, onImport, existin
 
   const exportToCSV = () => {
     try {
-      const headers = ['Name,SKU,Category,Price,GSTRate,Stock,MinStock,Base Unit,StockTracked,LinkedItems\n'];
+      const headers = ['Name,SKU,Category,HSNCode,Price,GSTRate,Stock,MinStock,Base Unit,StockTracked,LinkedItems\n'];
       const rows = filteredItems.map(
         (item) =>
-          `"${item.name}","${item.sku}","${item.category}",${item.price},${item.gstRate ?? 18},${item.stock},${item.minStock},"${item.baseUnit || (tracksStock(item) ? 'Pieces' : 'Other')}",${tracksStock(item)},"${(item.linkedMaterials || []).map((linked) => `${linked.name} x ${linked.quantity}`).join('; ')}"\n`
+          `"${item.name}","${item.sku}","${item.category}","${item.hsnCode || ''}",${item.price},${item.gstRate ?? defaultGstRate},${item.stock},${item.minStock},"${item.baseUnit || (tracksStock(item) ? 'Pieces' : 'Other')}",${tracksStock(item)},"${(item.linkedMaterials || []).map((linked) => `${linked.name} x ${linked.quantity}`).join('; ')}"\n`
       );
       const blob = new Blob([headers + rows.join('')], { type: 'text/csv' });
       const url = URL.createObjectURL(blob);
@@ -601,8 +605,9 @@ function InventoryManagement({ items, onAdd, onEdit, onDelete, onImport, existin
               name: rawName,
               sku: (rawSku || `IMPORT-${Date.now()}-${index}`).toUpperCase(),
               category: String(value('Category', 'category')).trim() || 'General',
+              hsnCode: String(value('HSNCode', 'HSN', 'HSN/SAC', 'SAC')).trim().toUpperCase(),
               price: Number(value('Price', 'Sale price')) || 0,
-              gstRate: taxMatch ? Number(taxMatch[0]) : 18,
+              gstRate: taxMatch ? Number(taxMatch[0]) : defaultGstRate,
               baseUnit: baseUnit || 'Other',
               stock: isPieceUnit(baseUnit) ? Math.max(0, Number(value('Stock', 'Current stock quantity')) || 0) : 0,
               minStock: isPieceUnit(baseUnit) ? Math.max(0, Number(value('MinStock', 'Minimum stock quantity')) || 0) : 0,
@@ -732,6 +737,7 @@ function InventoryManagement({ items, onAdd, onEdit, onDelete, onImport, existin
           <thead>
             <tr className="border-b border-gray-100 bg-white text-xs uppercase tracking-wider text-gray-500">
               <th className="p-4">Item</th>
+              <th className="p-4">HSN / GST</th>
               <th className="p-4">Price</th>
               <th className="p-4">Stock</th>
               <th className="p-4">Linked Material</th>
@@ -751,6 +757,14 @@ function InventoryManagement({ items, onAdd, onEdit, onDelete, onImport, existin
                       </span>
                     )}
                   </div>
+                </td>
+                <td className="p-4 text-xs text-gray-600">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="rounded bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-700">
+                      {item.gstRate ?? defaultGstRate}%
+                    </span>
+                    {item.hsnCode ? <span className="text-gray-500">HSN {item.hsnCode}</span> : null}
+                  </span>
                 </td>
                 <td className="p-4">₹{item.price.toLocaleString()}</td>
                 <td className="p-4 font-medium">
@@ -1191,9 +1205,10 @@ function DeleteItemDialog({ item, linkedBy, onCancel, onConfirm }) {
   );
 }
 
-function ItemForm({ item, items, onClose, onSubmit }) {
+function ItemForm({ item, items, defaultGstRate = 18, onClose, onSubmit }) {
   const linkedItems = items.filter((candidate) => candidate.id !== item?.id);
   const [formTab, setFormTab] = useState(item?.isPackage ? 'package' : 'item');
+  const [gstRateValue, setGstRateValue] = useState(String(item?.gstRate ?? defaultGstRate));
   const [baseUnit, setBaseUnit] = useState(
     item?.isPackage ? 'Pieces' : item?.baseUnit || (tracksStock(item || {}) ? 'Pieces' : 'Other')
   );
@@ -1272,13 +1287,45 @@ function ItemForm({ item, items, onClose, onSubmit }) {
             </div>
           )}
           <label className="text-xs font-medium text-gray-700">
+            HSN / SAC Code <span className="text-xs font-normal text-gray-400">(for GST)</span>
+            <input name="hsnCode" defaultValue={item?.hsnCode || ''} placeholder="e.g. 4911" className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm uppercase outline-none" />
+          </label>
+          <label className="text-xs font-medium text-gray-700">
             Selling price
             <input name="price" type="number" min="0" step="0.01" required defaultValue={item?.price || ''} className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none" />
           </label>
-          <label className="text-xs font-medium text-gray-700">
-            GST rate (%)
-            <input name="gstRate" type="number" min="0" max="100" step="0.01" required defaultValue={item?.gstRate ?? 18} className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none" />
-          </label>
+          <div className="sm:col-span-2 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-gray-700">GST rate (%)</span>
+              <div className="flex flex-wrap gap-1">
+                {COMMON_GST_RATES.map((rate) => (
+                  <button
+                    key={rate}
+                    type="button"
+                    onClick={() => setGstRateValue(String(rate))}
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
+                      Number(gstRateValue) === rate
+                        ? 'bg-indigo-600 text-white'
+                        : 'border border-gray-200 bg-gray-50 text-gray-600 hover:bg-gray-100'
+                    }`}
+                  >
+                    {rate}%
+                  </button>
+                ))}
+              </div>
+            </div>
+            <input
+              name="gstRate"
+              type="number"
+              min="0"
+              max="100"
+              step="0.01"
+              required
+              value={gstRateValue}
+              onChange={(e) => setGstRateValue(e.target.value)}
+              className="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none"
+            />
+          </div>
           {stockTracked && <label className="text-xs font-medium text-gray-700">
             Opening stock
             <input name="stock" type="number" min="0" required defaultValue={item?.stock ?? ''} className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none" />

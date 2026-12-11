@@ -39,8 +39,14 @@
         "from": "prisma/dev-seed.db",
         "to": "prisma/dev.db"
       },
-      "public/logo.jpg",
-      "public/signature.png"
+      {
+        "from": "public",
+        "to": "public",
+        "filter": [
+          "logo.*",
+          "signature*.*"
+        ]
+      }
     ],
     "asarUnpack": [
       "node_modules/@prisma/client/**/*",

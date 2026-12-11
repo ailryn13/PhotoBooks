@@ -4,7 +4,6 @@ import express from 'express';
 import cors from 'cors';
 import fs from 'fs';
 import path from 'path';
-import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
@@ -73,7 +72,7 @@ const googleDriveDateParts = (date = new Date()) => {
 };
 
 const GOOGLE_SCRIPT_WEBHOOK_URL =
-  process.env.GOOGLE_SCRIPT_WEBHOOK_URL ||
+  process.env.GOOGLE_SCRIPT_WEBHOOK_URL ??
   'https://script.google.com/macros/s/AKfycbzTemvT2csrH67aTZwW1jifGhEaJa5Vko8Z_A1WKDbDvcP93AhWaVBAzaHUq9J4-4MWPQ/exec';
 
 const GOOGLE_DRIVE_ROOT_FOLDER = process.env.GOOGLE_DRIVE_ROOT_FOLDER || 'PhotoBooks_POS';
@@ -107,6 +106,7 @@ const postFileToGoogleScriptWebhook = async ({
       overwrite,
     }),
     redirect: 'follow',
+    signal: AbortSignal.timeout(25000),
   });
 
   const rawText = await response.text();
@@ -129,7 +129,7 @@ const uploadPdfToGoogleDrive = async (pdfPath, invoiceNo, billDate) => {
     throw new Error(`Local PDF file not found at ${pdfPath}`);
   }
 
-  const safeFileName = `${String(invoiceNo).replace(/[\/\\:]/g, '-')}.pdf`;
+  const safeFileName = `${String(invoiceNo).replace(/[/\\:]/g, '-')}.pdf`;
   const pdfBuffer = fs.readFileSync(pdfPath);
 
   const result = await postFileToGoogleScriptWebhook({
@@ -243,14 +243,18 @@ const sendInvoicePdfToWhatsApp = async (invoiceNo) => {
 
 const dbPath = process.env.DB_PATH || path.join(dataDir, 'dev.db');
 const db = new Database(dbPath);
+db.pragma('journal_mode = WAL');
+db.pragma('busy_timeout = 5000');
+db.pragma('foreign_keys = ON');
 
-// Ensure Item, Sale, and Customer tables exist
+// Ensure Item, Sale, Customer, and AppSettings tables exist
 db.exec(`
   CREATE TABLE IF NOT EXISTS Item (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     sku TEXT UNIQUE NOT NULL,
     category TEXT DEFAULT 'General',
+    hsnCode TEXT DEFAULT '',
     price REAL NOT NULL,
     gstRate REAL DEFAULT 18,
     baseUnit TEXT DEFAULT 'Pieces',
@@ -273,15 +277,21 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS Sale (
     id TEXT PRIMARY KEY,
     invoiceNo TEXT UNIQUE NOT NULL,
+    jobNo TEXT DEFAULT '',
     customerName TEXT DEFAULT 'Walk-in',
     customerPlace TEXT DEFAULT '',
     customerPhone TEXT NOT NULL,
+    customerGstin TEXT DEFAULT '',
+    placeOfSupply TEXT DEFAULT '',
+    supplyType TEXT DEFAULT 'INTRA_STATE',
     subtotal REAL DEFAULT 0,
     total REAL NOT NULL,
     paidAmount REAL DEFAULT 0,
     balanceAmount REAL DEFAULT 0,
     cgst REAL NOT NULL,
     sgst REAL NOT NULL,
+    igst REAL DEFAULT 0,
+    taxBreakdownJson TEXT DEFAULT '[]',
     itemsJson TEXT DEFAULT '[]',
     pdfPath TEXT DEFAULT '',
     documentType TEXT DEFAULT 'Estimate',
@@ -294,6 +304,8 @@ db.exec(`
     name TEXT NOT NULL,
     place TEXT DEFAULT '',
     phone TEXT UNIQUE NOT NULL,
+    gstin TEXT DEFAULT '',
+    stateCode TEXT DEFAULT '',
     totalBilled REAL DEFAULT 0,
     totalPaid REAL DEFAULT 0,
     balance REAL DEFAULT 0,
@@ -308,17 +320,26 @@ db.exec(`
     amount REAL NOT NULL,
     paidAt DATETIME DEFAULT CURRENT_TIMESTAMP
   );
+
+  CREATE TABLE IF NOT EXISTS AppSettings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
 `);
 
-const itemColumns = db.prepare('PRAGMA table_info(Item)').all();
-if (!itemColumns.some((column) => column.name === 'stockTracked')) {
-  db.exec('ALTER TABLE Item ADD COLUMN stockTracked INTEGER NOT NULL DEFAULT 1');
-}
-try { db.exec(`ALTER TABLE Item ADD COLUMN gstRate REAL DEFAULT 18;`); } catch {}
-try { db.exec(`ALTER TABLE Item ADD COLUMN isPackage INTEGER NOT NULL DEFAULT 0;`); } catch {}
-if (!itemColumns.some((column) => column.name === 'baseUnit')) {
-  db.exec("ALTER TABLE Item ADD COLUMN baseUnit TEXT DEFAULT 'Pieces'");
-}
+const ensureColumn = (tableName, columnName, columnDef) => {
+  const columns = db.prepare(`PRAGMA table_info(${tableName})`).all();
+  if (!columns.some((column) => column.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef}`);
+  }
+};
+
+ensureColumn('Item', 'stockTracked', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('Item', 'gstRate', 'REAL DEFAULT 18');
+ensureColumn('Item', 'isPackage', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('Item', 'baseUnit', "TEXT DEFAULT 'Pieces'");
+ensureColumn('Item', 'hsnCode', "TEXT DEFAULT ''");
 db.exec(`
   UPDATE Item
   SET baseUnit = CASE
@@ -328,14 +349,81 @@ db.exec(`
     ELSE baseUnit
   END
 `);
-try { db.exec(`ALTER TABLE Sale ADD COLUMN customerPlace TEXT DEFAULT '';`); } catch {}
-try { db.exec(`ALTER TABLE Sale ADD COLUMN subtotal REAL DEFAULT 0;`); } catch {}
-try { db.exec(`ALTER TABLE Sale ADD COLUMN paidAmount REAL DEFAULT 0;`); } catch {}
-try { db.exec(`ALTER TABLE Sale ADD COLUMN balanceAmount REAL DEFAULT 0;`); } catch {}
-try { db.exec(`ALTER TABLE Sale ADD COLUMN itemsJson TEXT DEFAULT '[]';`); } catch {}
-try { db.exec(`ALTER TABLE Sale ADD COLUMN pdfPath TEXT DEFAULT '';`); } catch {}
-try { db.exec(`ALTER TABLE Sale ADD COLUMN documentType TEXT DEFAULT 'Estimate';`); } catch {}
-try { db.exec(`ALTER TABLE Customer ADD COLUMN place TEXT DEFAULT '';`); } catch {}
+ensureColumn('Sale', 'customerPlace', "TEXT DEFAULT ''");
+ensureColumn('Sale', 'jobNo', "TEXT DEFAULT ''");
+ensureColumn('Sale', 'customerGstin', "TEXT DEFAULT ''");
+ensureColumn('Sale', 'placeOfSupply', "TEXT DEFAULT ''");
+ensureColumn('Sale', 'supplyType', "TEXT DEFAULT 'INTRA_STATE'");
+ensureColumn('Sale', 'subtotal', 'REAL DEFAULT 0');
+ensureColumn('Sale', 'paidAmount', 'REAL DEFAULT 0');
+ensureColumn('Sale', 'balanceAmount', 'REAL DEFAULT 0');
+ensureColumn('Sale', 'igst', 'REAL DEFAULT 0');
+ensureColumn('Sale', 'taxBreakdownJson', "TEXT DEFAULT '[]'");
+ensureColumn('Sale', 'itemsJson', "TEXT DEFAULT '[]'");
+ensureColumn('Sale', 'pdfPath', "TEXT DEFAULT ''");
+ensureColumn('Sale', 'documentType', "TEXT DEFAULT 'Estimate'");
+ensureColumn('Customer', 'place', "TEXT DEFAULT ''");
+ensureColumn('Customer', 'gstin', "TEXT DEFAULT ''");
+ensureColumn('Customer', 'stateCode', "TEXT DEFAULT ''");
+
+const INDIAN_GST_STATES = {
+  '01': 'Jammu and Kashmir', '02': 'Himachal Pradesh', '03': 'Punjab', '04': 'Chandigarh',
+  '05': 'Uttarakhand', '06': 'Haryana', '07': 'Delhi', '08': 'Rajasthan',
+  '09': 'Uttar Pradesh', '10': 'Bihar', '11': 'Sikkim', '12': 'Arunachal Pradesh',
+  '13': 'Nagaland', '14': 'Manipur', '15': 'Mizoram', '16': 'Tripura',
+  '17': 'Meghalaya', '18': 'Assam', '19': 'West Bengal', '20': 'Jharkhand',
+  '21': 'Odisha', '22': 'Chhattisgarh', '23': 'Madhya Pradesh', '24': 'Gujarat',
+  '26': 'Dadra and Nagar Haveli and Daman and Diu', '27': 'Maharashtra', '29': 'Karnataka',
+  '30': 'Goa', '31': 'Lakshadweep', '32': 'Kerala', '33': 'Tamil Nadu',
+  '34': 'Puducherry', '35': 'Andaman and Nicobar Islands', '36': 'Telangana',
+  '37': 'Andhra Pradesh', '38': 'Ladakh', '97': 'Other Territory',
+};
+const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+const normalizeGstin = (val) => String(val || '').trim().toUpperCase().replace(/\s+/g, '');
+const parseGstRate = (val, fallback = 18) => {
+  if (val === '' || val === null || val === undefined) return fallback;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.min(100, Math.round(num * 100) / 100);
+};
+const roundCurrency = (val) => Math.round((Number(val) || 0) * 100) / 100;
+
+const DEFAULT_BUSINESS_SETTINGS = {
+  businessName: 'PHOTO BOOKS',
+  email: 'billing@photobooks.in',
+  phone: '8754540404',
+  supportPhone: '8754540404',
+  gstin: '33ABEFP8960D1Z7',
+  stateCode: '33',
+  stateName: 'Tamil Nadu',
+  address: '10/1.11/1 Parasakthi building upstairs Madrai road, Tirunelveli junction Tirunelveli',
+  upiId: 'eazypay.ntb1100092027@icici',
+  terminalId: 'POS-MAIN-01',
+  defaultGstRate: 18,
+  bankName: 'ICICI BANK LIMITED, TIRUNELVELI JUNCTION',
+  bankAccountNo: '613505500805',
+  bankIfsc: 'ICIC0006135',
+  invoiceTerms:
+    '1. Prices include applicable GST unless stated otherwise.\n2. Verify product details, quantity, spelling, photographs, and layout before approval/printing.\n3. Confirmed orders are non-refundable once production begins; any balance is payable before delivery.',
+};
+
+const getBusinessSettings = () => {
+  try {
+    const row = db.prepare("SELECT value FROM AppSettings WHERE key = 'businessProfile'").get();
+    if (!row) return { ...DEFAULT_BUSINESS_SETTINGS };
+    const parsed = JSON.parse(row.value);
+    const merged = { ...DEFAULT_BUSINESS_SETTINGS, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+    merged.defaultGstRate = parseGstRate(merged.defaultGstRate, 18);
+    merged.gstin = normalizeGstin(merged.gstin) || DEFAULT_BUSINESS_SETTINGS.gstin;
+    const derivedCode = merged.gstin.slice(0, 2);
+    const stateCode = String(merged.stateCode || derivedCode || '33').padStart(2, '0');
+    merged.stateCode = stateCode;
+    merged.stateName = merged.stateName || INDIAN_GST_STATES[stateCode] || 'Tamil Nadu';
+    return merged;
+  } catch {
+    return { ...DEFAULT_BUSINESS_SETTINGS };
+  }
+};
 
 db.exec('UPDATE Item SET stock = 0, minStock = 0, stockTracked = 0 WHERE isPackage = 1');
 
@@ -355,7 +443,7 @@ const isStockTrackedItem = (item) =>
 
 const getItemsWithMaterials = () => {
   const items = db.prepare(`
-    SELECT i.id, i.name, i.sku, i.category, i.price, i.gstRate, i.baseUnit, i.stock, i.minStock,
+    SELECT i.id, i.name, i.sku, i.category, i.hsnCode, i.price, i.gstRate, i.baseUnit, i.stock, i.minStock,
            i.stockTracked, i.isPackage, i.createdAt, m.materialItemId,
            m.quantity AS materialQuantity, material.name AS materialName
     FROM Item i
@@ -596,143 +684,195 @@ function numToWords(price) {
   return word.trim() + ' Rupees only';
 }
 
-// Helper: Draw invoice PDF with item-specific GST rates & Summary Box
+// Helper: Draw invoice PDF with dynamic item-specific GST rates, HSN, IGST/CGST+SGST & multi-page pagination
 function buildInvoicePdfBuffer(bill, qrBuffer) {
   return new Promise((resolve, reject) => {
     try {
       const doc = new PDFDocument({ size: 'A4', margin: 30 });
-      const signaturePath = isPackaged
-        ? path.join(process.resourcesPath, 'public', 'signature.png')
-        : path.join(__dirname, '../public/signature1.png');
+      const signatureCandidates = isPackaged
+        ? [
+            path.join(process.resourcesPath, 'public', 'signature1.png'),
+            path.join(process.resourcesPath, 'public', 'signature.png'),
+          ]
+        : [
+            path.join(__dirname, '../public/signature1.png'),
+            path.join(__dirname, '../public/signature.png'),
+          ];
+      const signaturePath = signatureCandidates.find((candidate) => fs.existsSync(candidate)) || '';
       const buffers = [];
       doc.on('data', (chunk) => buffers.push(chunk));
       doc.on('end', () => resolve(Buffer.concat(buffers)));
       doc.on('error', reject);
 
-      // --- HEADER ---
-      const possibleLogos = [
-        path.join(__dirname, 'logo.png'),
-        path.join(__dirname, 'logo.jpg'),
-        path.join(__dirname, '../public/logo.png'),
-        path.join(__dirname, '../public/logo.jpg'),
-      ];
-      let logoRendered = false;
-      for (const p of possibleLogos) {
-        if (fs.existsSync(p)) {
-          try {
-            doc.image(p, 30, 28, { width: 65 });
-            logoRendered = true;
-            break;
-          } catch (err) {
-            console.warn('Skipping incompatible logo file:', p, err.message);
+      const isSale = bill.documentType === 'Sale';
+      const documentTitle = isSale ? 'Tax Invoice' : 'Estimate invoice';
+      const stateCode = String(bill.storeStateCode || (bill.storeGstin || '').slice(0, 2) || '33').padStart(2, '0');
+      const stateName = bill.storeStateName || INDIAN_GST_STATES[stateCode] || 'Tamil Nadu';
+      const supplyType = bill.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE';
+      const defaultGstRate = parseGstRate(bill.defaultGstRate, 18);
+
+      const drawHeaderAndBoxes = () => {
+        const possibleLogos = [
+          path.join(__dirname, 'logo.png'),
+          path.join(__dirname, 'logo.jpg'),
+          path.join(__dirname, '../public/logo.png'),
+          path.join(__dirname, '../public/logo.jpg'),
+        ];
+        let logoRendered = false;
+        for (const p of possibleLogos) {
+          if (fs.existsSync(p)) {
+            try {
+              doc.image(p, 30, 28, { width: 65 });
+              logoRendered = true;
+              break;
+            } catch (err) {
+              console.warn('Skipping incompatible logo file:', p, err.message);
+            }
           }
         }
-      }
-      if (!logoRendered) {
-        doc.font('Helvetica-Bold').fontSize(14).text(bill.storeName, 30, 35);
-      }
+        if (!logoRendered) {
+          doc.font('Helvetica-Bold').fontSize(14).text(bill.storeName, 30, 35);
+        }
 
-      const documentTitle = bill.documentType === 'Sale' ? 'Invoice' : 'Estimate invoice';
-      doc.font('Helvetica-Bold').fontSize(14).text(documentTitle, 0, 35, { align: 'center' });
+        doc.fillColor('#000').font('Helvetica-Bold').fontSize(14).text(documentTitle, 0, 35, { align: 'center' });
 
-      doc
-        .font('Helvetica-Bold')
-        .fontSize(13)
-        .text(bill.storeName, 300, 30, { align: 'right', width: 265 });
-      doc
-        .font('Helvetica')
-        .fontSize(8)
-        .text(bill.storeAddress, 300, 48, { align: 'right', width: 265 });
-      doc.text(`Phone no: ${bill.storePhone}`, 300, 70, { align: 'right', width: 265 });
-      doc.text(`GSTIN: ${bill.storeGstin}, State: 33-Tamil Nadu`, 300, 82, {
-        align: 'right',
-        width: 265,
-      });
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(13)
+          .text(bill.storeName, 300, 30, { align: 'right', width: 265 });
+        doc
+          .font('Helvetica')
+          .fontSize(8)
+          .text(bill.storeAddress, 300, 48, { align: 'right', width: 265 });
+        doc.text(`Phone no: ${bill.storePhone}`, 300, 70, { align: 'right', width: 265 });
+        doc.text(`GSTIN: ${bill.storeGstin}, State: ${stateCode}-${stateName}`, 300, 82, {
+          align: 'right',
+          width: 265,
+        });
 
-      // --- INFO BOXES ---
-      const boxY = 105;
-      doc.lineWidth(0.5);
+        const boxY = 105;
+        doc.lineWidth(0.5).strokeColor('#000');
+        const displayCustomerTitle = bill.customerPlace
+          ? `${bill.customerName} (${bill.customerPlace})`
+          : bill.customerName;
 
-      const displayCustomerTitle = bill.customerPlace
-        ? `${bill.customerName} (${bill.customerPlace})`
-        : bill.customerName;
+        doc.rect(30, boxY, 267, 14).fillAndStroke('#e5e7eb', '#000');
+        doc.fillColor('#000').font('Helvetica-Bold').fontSize(8).text(`${documentTitle} For`, 35, boxY + 4);
+        doc.rect(30, boxY, 267, 56).stroke();
+        doc.font('Helvetica-Bold').fontSize(9).text(displayCustomerTitle, 35, boxY + 18, { width: 257 });
+        let custY = boxY + 31;
+        if (bill.customerPhone && bill.customerPhone !== 'N/A') {
+          doc.font('Helvetica').fontSize(8).text(`+${bill.customerPhone}`, 35, custY);
+          custY += 10;
+        }
+        if (bill.customerGstin) {
+          doc.font('Helvetica').fontSize(7.5).text(`GSTIN: ${bill.customerGstin}`, 35, custY);
+        }
 
-      doc.rect(30, boxY, 267, 14).fillAndStroke('#e5e7eb', '#000');
-      doc.fillColor('#000').font('Helvetica-Bold').fontSize(8).text(`${documentTitle} For`, 35, boxY + 4);
-      doc.rect(30, boxY, 267, 52).stroke();
-      doc.font('Helvetica-Bold').fontSize(9).text(displayCustomerTitle, 35, boxY + 20);
-      if (bill.customerPhone && bill.customerPhone !== 'N/A') {
-        doc.font('Helvetica').fontSize(8).text(`+${bill.customerPhone}`, 35, boxY + 34);
-      }
-
-      doc.rect(297, boxY, 268, 14).fillAndStroke('#e5e7eb', '#000');
-      doc
-        .fillColor('#000')
-        .font('Helvetica-Bold')
-        .fontSize(8)
-        .text(`${documentTitle} Details`, 302, boxY + 4);
-      doc.rect(297, boxY, 268, 52).stroke();
-      doc.font('Helvetica').fontSize(9).text(`${documentTitle} No: ${bill.invoiceNo}`, 302, boxY + 20);
-      doc.text(`Date: ${bill.date}`, 302, boxY + 34);
-
-      // --- TABLE HEADER ---
-      // Columns: # | Name of the product | Qty | GST-inclusive price | Final amount
-      const thY = 165;
-      const isSale = bill.documentType === 'Sale';
-      doc.rect(30, thY, 535, 18).fillAndStroke('#6b7280', '#000');
+        doc.rect(297, boxY, 268, 14).fillAndStroke('#e5e7eb', '#000');
+        doc
+          .fillColor('#000')
+          .font('Helvetica-Bold')
+          .fontSize(8)
+          .text(`${documentTitle} Details`, 302, boxY + 4);
+        doc.rect(297, boxY, 268, 56).stroke();
+        doc.font('Helvetica').fontSize(8.5).text(`${isSale ? 'Invoice' : 'Estimate'} No: ${bill.invoiceNo}`, 302, boxY + 18);
+        doc.text(`Date: ${bill.date}`, 302, boxY + 30);
+        if (bill.placeOfSupply) {
+          doc.fontSize(7.5).text(`Place of Supply: ${bill.placeOfSupply}`, 302, boxY + 42, { width: 258 });
+        }
+      };
 
       const cols = [
         { x: 30, w: 22, label: '#' },
-        { x: 52, w: 183, label: 'Name of the product' },
-        { x: 235, w: 38, label: 'Qty' },
-        { x: 273, w: 97, label: bill.documentType === 'Sale' ? 'Price (Incl. GST)' : 'Price' },
-        { x: 370, w: 195, label: 'Final Amount' },
+        { x: 52, w: 168, label: 'Name of the product' },
+        { x: 220, w: 48, label: 'HSN' },
+        { x: 268, w: 34, label: 'Qty' },
+        { x: 302, w: 85, label: isSale ? 'Price (Incl. GST)' : 'Price' },
+        { x: 387, w: 48, label: isSale ? 'GST %' : '' },
+        { x: 435, w: 130, label: 'Final Amount' },
       ];
 
-      doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7.5);
-      cols.forEach((col) => {
-        doc.text(col.label, col.x + 4, thY + 5, {
-          width: col.w - 8,
-          align: col.label === 'Qty' ? 'center' : col.x >= 273 ? 'right' : 'left',
+      const drawTableHeader = (yPos) => {
+        doc.rect(30, yPos, 535, 18).fillAndStroke('#6b7280', '#000');
+        doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7.5);
+        cols.forEach((col) => {
+          if (!col.label) return;
+          const align =
+            col.label === 'Qty' || col.label === 'HSN' || col.label === 'GST %'
+              ? 'center'
+              : col.x >= 302
+                ? 'right'
+                : 'left';
+          doc.text(col.label, col.x + 3, yPos + 5, { width: col.w - 6, align });
         });
-      });
+      };
 
-      // --- TABLE ROWS ---
-      let trY = thY + 18;
+      const closeTableGrid = (startY, endY) => {
+        doc.strokeColor('#000');
+        cols.forEach((col) => {
+          doc.moveTo(col.x, startY).lineTo(col.x, endY).stroke();
+        });
+        doc.moveTo(565, startY).lineTo(565, endY).stroke();
+      };
+
+      drawHeaderAndBoxes();
+      let pageTableStartY = 168;
+      drawTableHeader(pageTableStartY);
+
+      let trY = pageTableStartY + 18;
       let totalQty = 0;
-      let sumProductAmount = 0;
       let sumGstAmount = 0;
       let sumAmountPlusGst = 0;
-
-      doc.fillColor('#000').fontSize(8.5);
+      const rateBuckets = new Map();
 
       bill.items.forEach((item, idx) => {
+        if (trY > 690) {
+          closeTableGrid(pageTableStartY, trY);
+          doc.moveTo(30, trY).lineTo(565, trY).stroke();
+          doc.addPage();
+          pageTableStartY = 30;
+          drawTableHeader(pageTableStartY);
+          trY = pageTableStartY + 18;
+        }
+
         const qty = Number(item.qty) || 1;
         const unitPrice = Number(item.price) || 0;
         const amountPlusGst = unitPrice * qty;
-        const gstRate = Number(item.gstRate ?? 18);
-        const productAmount = amountPlusGst / (1 + gstRate / 100);
+        const gstRate = parseGstRate(item.gstRate, defaultGstRate);
+        const productAmount = gstRate > 0 ? amountPlusGst / (1 + gstRate / 100) : amountPlusGst;
         const gstAmount = amountPlusGst - productAmount;
 
         if (!item.displayOnly) {
           totalQty += qty;
-          sumProductAmount += productAmount;
           sumGstAmount += gstAmount;
           sumAmountPlusGst += amountPlusGst;
+          const bucket = rateBuckets.get(gstRate) || { rate: gstRate, tax: 0 };
+          bucket.tax += gstAmount;
+          rateBuckets.set(gstRate, bucket);
         }
 
-        doc.font('Helvetica-Bold').text(String(idx + 1), cols[0].x + 4, trY + 5);
-        doc.text(item.name, cols[1].x + 4, trY + 5, { width: cols[1].w - 8 });
-        doc.text(String(qty), cols[2].x + 4, trY + 5, {
-          width: cols[2].w - 8,
+        doc.fillColor('#000').fontSize(8);
+        doc.font('Helvetica-Bold').text(String(idx + 1), cols[0].x + 3, trY + 5);
+        doc.text(item.name, cols[1].x + 3, trY + 5, { width: cols[1].w - 6, ellipsis: true });
+        doc.font('Helvetica').text(item.hsnCode || '-', cols[2].x + 3, trY + 5, {
+          width: cols[2].w - 6,
           align: 'center',
         });
-        doc.text(`Rs. ${unitPrice.toFixed(2)}`, cols[3].x + 4, trY + 5, {
-          width: cols[3].w - 8,
+        doc.font('Helvetica-Bold').text(String(qty), cols[3].x + 3, trY + 5, {
+          width: cols[3].w - 6,
+          align: 'center',
+        });
+        doc.text(`Rs. ${unitPrice.toFixed(2)}`, cols[4].x + 3, trY + 5, {
+          width: cols[4].w - 6,
           align: 'right',
         });
-        doc.text(item.displayOnly ? 'Included' : `Rs. ${amountPlusGst.toFixed(2)}`, cols[4].x + 4, trY + 5, {
-          width: cols[4].w - 8,
+        doc.font('Helvetica').text(isSale && !item.displayOnly ? `${gstRate}%` : '-', cols[5].x + 3, trY + 5, {
+          width: cols[5].w - 6,
+          align: 'center',
+        });
+        doc.font('Helvetica-Bold').text(item.displayOnly ? 'Included' : `Rs. ${amountPlusGst.toFixed(2)}`, cols[6].x + 3, trY + 5, {
+          width: cols[6].w - 6,
           align: 'right',
         });
 
@@ -741,29 +881,25 @@ function buildInvoicePdfBuffer(bill, qrBuffer) {
       });
 
       const minTableHeight = 110;
-      if (trY - thY < minTableHeight) {
-        trY = thY + minTableHeight;
+      if (pageTableStartY === 168 && trY - pageTableStartY < minTableHeight) {
+        trY = pageTableStartY + minTableHeight;
       }
 
-      doc.strokeColor('#000');
-      cols.forEach((col) => {
-        doc.moveTo(col.x, thY).lineTo(col.x, trY + 18).stroke();
-      });
-      doc.moveTo(565, thY).lineTo(565, trY + 18).stroke();
+      closeTableGrid(pageTableStartY, trY + 18);
 
       // Total Row
       doc.moveTo(30, trY).lineTo(565, trY).stroke();
-      doc.font('Helvetica-Bold').fontSize(8.5).text('Total', cols[1].x + 4, trY + 5);
-      doc.text(String(totalQty), cols[2].x + 4, trY + 5, {
-        width: cols[2].w - 8,
+      doc.fillColor('#000').font('Helvetica-Bold').fontSize(8.5).text('Total', cols[1].x + 3, trY + 5);
+      doc.text(String(totalQty), cols[3].x + 3, trY + 5, {
+        width: cols[3].w - 6,
         align: 'center',
       });
-      doc.text('-', cols[3].x + 4, trY + 5, {
-        width: cols[3].w - 8,
+      doc.text('-', cols[4].x + 3, trY + 5, {
+        width: cols[4].w - 6,
         align: 'right',
       });
-      doc.text(`Rs. ${sumAmountPlusGst.toFixed(2)}`, cols[4].x + 4, trY + 5, {
-        width: cols[4].w - 8,
+      doc.text(`Rs. ${sumAmountPlusGst.toFixed(2)}`, cols[6].x + 3, trY + 5, {
+        width: cols[6].w - 6,
         align: 'right',
       });
 
@@ -771,47 +907,71 @@ function buildInvoicePdfBuffer(bill, qrBuffer) {
       doc.moveTo(30, trY).lineTo(565, trY).stroke();
 
       // --- BOTTOM SECTION ---
-      const bY = trY + 8;
-      const totalCgst = sumGstAmount / 2;
-      const totalSgst = sumGstAmount / 2;
+      let bY = trY + 8;
+      if (bY > 590) {
+        doc.addPage();
+        bY = 30;
+      }
+
+      const sortedSlabs = [...rateBuckets.values()].sort((a, b) => a.rate - b.rate);
+      const gstLines = [];
+      for (const slab of sortedSlabs) {
+        if (slab.rate === 0) {
+          gstLines.push('GST (0% / Exempt) = Rs. 0.00');
+        } else if (supplyType === 'INTER_STATE') {
+          gstLines.push(`IGST (${slab.rate}%) = Rs. ${slab.tax.toFixed(2)}`);
+        } else {
+          const half = Number((slab.rate / 2).toFixed(2));
+          gstLines.push(`CGST (${half}%) = Rs. ${(slab.tax / 2).toFixed(2)}`);
+          gstLines.push(`SGST (${half}%) = Rs. ${(slab.tax / 2).toFixed(2)}`);
+        }
+      }
+      const totalLabel =
+        sortedSlabs.length === 1
+          ? `Total GST (${sortedSlabs[0].rate}%) = Rs. ${sumGstAmount.toFixed(2)}`
+          : `Total GST = Rs. ${sumGstAmount.toFixed(2)}`;
+
+      const bottomBoxHeight = Math.max(105, isSale ? 44 + gstLines.length * 13 : 105);
 
       if (isSale) {
         doc.rect(30, bY, 270, 14).fillAndStroke('#6b7280', '#000');
         doc.fillColor('#fff').font('Helvetica-Bold').fontSize(8).text('GST Details', 35, bY + 3);
-        doc.rect(30, bY, 270, 105).stroke();
-        doc.fillColor('#000').font('Helvetica-Bold').fontSize(8.5);
-        doc.text(`CGST (9%) = Rs. ${totalCgst.toFixed(2)}`, 35, bY + 20);
-        doc.text(`SGST (9%) = Rs. ${totalSgst.toFixed(2)}`, 35, bY + 38);
-        doc.font('Helvetica-Bold').text(`GST (18%) = Rs. ${sumGstAmount.toFixed(2)}`, 35, bY + 56);
+        doc.rect(30, bY, 270, bottomBoxHeight).stroke();
+        doc.fillColor('#000').font('Helvetica').fontSize(8);
+        let lineY = bY + 20;
+        gstLines.forEach((line) => {
+          doc.text(line, 35, lineY);
+          lineY += 13;
+        });
+        doc.font('Helvetica-Bold').text(totalLabel, 35, Math.max(lineY + 2, bY + bottomBoxHeight - 18));
       }
 
       // Right Column: Amounts Box
-      // The right box contains amounts, without the GST split-up.
       doc.rect(300, bY, 265, 14).fillAndStroke('#6b7280', '#000');
       doc.fillColor('#fff').font('Helvetica-Bold').fontSize(8).text('Amounts', 305, bY + 3);
-      doc.rect(300, bY, 265, 105).stroke();
+      doc.rect(300, bY, 265, bottomBoxHeight).stroke();
 
-      doc.fillColor('#000').font('Helvetica').fontSize(8);
-      doc.font('Helvetica-Bold').fontSize(8.5);
+      doc.fillColor('#000').font('Helvetica-Bold').fontSize(8.5);
       doc.text('Final amount =', 305, bY + 21);
       doc.text(`Rs. ${sumAmountPlusGst.toFixed(2)}`, 460, bY + 21, {
         width: 100,
         align: 'right',
       });
-      doc.rect(300, bY + 68, 265, 14).fillAndStroke('#6b7280', '#000');
+      const wordsHeaderY = bY + bottomBoxHeight - 37;
+      doc.rect(300, wordsHeaderY, 265, 14).fillAndStroke('#6b7280', '#000');
       doc
         .fillColor('#fff')
         .font('Helvetica-Bold')
         .fontSize(8)
-        .text('Amount In Words', 305, bY + 71);
-      doc.rect(300, bY + 82, 265, 23).fillAndStroke('#f3f4f6', '#000');
+        .text('Amount In Words', 305, wordsHeaderY + 3);
+      doc.rect(300, wordsHeaderY + 14, 265, 23).fillAndStroke('#f3f4f6', '#000');
       doc
         .font('Helvetica-Bold')
         .fontSize(7.3)
         .fillColor('#000')
-        .text(numToWords(sumAmountPlusGst), 305, bY + 85, { width: 250 });
+        .text(numToWords(sumAmountPlusGst), 305, wordsHeaderY + 17, { width: 250 });
 
-      const lowY = bY + 105;
+      const lowY = bY + bottomBoxHeight;
 
       doc.rect(30, lowY, 195, 14).fillAndStroke('#6b7280', '#000');
       doc.fillColor('#fff').font('Helvetica-Bold').fontSize(8).text('Bank Details', 35, lowY + 3);
@@ -822,12 +982,16 @@ function buildInvoicePdfBuffer(bill, qrBuffer) {
         doc.fillColor('#000').font('Helvetica-Bold').fontSize(6).text('UPI SCAN TO PAY', 37, lowY + 82);
       }
 
-      doc.fillColor('#000').font('Helvetica-Bold').fontSize(7);
-      doc.text('Name : ICICI BANK LIMITED,', 100, lowY + 22);
-      doc.text('TIRUNELVELI JUNCTION', 100, lowY + 31);
-      doc.text('Account No. : 613505500805', 100, lowY + 42);
-      doc.text('IFSC code : ICIC0006135', 100, lowY + 53);
-      doc.text(`Account holder's name : ${bill.storeName}`, 100, lowY + 64, { width: 120 });
+      const bankName = bill.bankName || DEFAULT_BUSINESS_SETTINGS.bankName;
+      const bankAccountNo = bill.bankAccountNo || DEFAULT_BUSINESS_SETTINGS.bankAccountNo;
+      const bankIfsc = bill.bankIfsc || DEFAULT_BUSINESS_SETTINGS.bankIfsc;
+      const invoiceTerms = bill.invoiceTerms || DEFAULT_BUSINESS_SETTINGS.invoiceTerms;
+
+      doc.fillColor('#000').font('Helvetica-Bold').fontSize(6.8);
+      doc.text(`Name : ${bankName}`, 100, lowY + 20, { width: 120 });
+      doc.text(`Account No. : ${bankAccountNo}`, 100, lowY + 42, { width: 120 });
+      doc.text(`IFSC code : ${bankIfsc}`, 100, lowY + 54, { width: 120 });
+      doc.text(`Account holder's name : ${bill.storeName}`, 100, lowY + 66, { width: 120 });
 
       doc.rect(225, lowY, 170, 14).fillAndStroke('#6b7280', '#000');
       doc
@@ -839,13 +1003,8 @@ function buildInvoicePdfBuffer(bill, qrBuffer) {
       doc
         .fillColor('#000')
         .font('Helvetica-Bold')
-        .fontSize(6.5)
-        .text(
-          '1. Prices include applicable GST unless stated otherwise.\n2. Verify product details, quantity, spelling, photographs, and layout before approval/printing.\n3. Confirmed orders are non-refundable once production begins; any balance is payable before delivery.',
-          230,
-          lowY + 20,
-          { width: 155, lineGap: 2 }
-        );
+        .fontSize(6.3)
+        .text(invoiceTerms, 230, lowY + 20, { width: 155, lineGap: 1.5 });
 
       const sigBoxX = 395;
       const sigBoxY = lowY;
@@ -858,7 +1017,7 @@ function buildInvoicePdfBuffer(bill, qrBuffer) {
           width: 160,
           align: 'center',
         });
-      if (fs.existsSync(signaturePath)) {
+      if (signaturePath && fs.existsSync(signaturePath)) {
         doc.save();
         doc.rect(sigBoxX + 10, sigBoxY + 18, 150, 42).clip();
         doc.image(signaturePath, sigBoxX + 10, sigBoxY + 18, {
@@ -887,6 +1046,85 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use('/archives', express.static(archiveDir));
+
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, db: 'connected', whatsapp: isWaConnected });
+});
+
+app.get('/api/backup-status', (req, res) => {
+  try {
+    res.json(getBackupStatusSummary());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/backup-now', async (req, res) => {
+  try {
+    const trigger = req.body?.trigger === 'close' ? 'close' : 'manual';
+    const succeeded = await runDailyGoogleDriveExports(new Date(), trigger);
+    const backupStatus = getBackupStatusSummary();
+    const sales = db.prepare('SELECT * FROM Sale ORDER BY createdAt DESC').all().map(formatSaleResponse);
+    res.status(succeeded ? 200 : 502).json({
+      success: succeeded,
+      backupStatus,
+      sales,
+      error: succeeded ? '' : backupStatus.lastError || 'Google Drive backup failed.',
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message, backupStatus: getBackupStatusSummary() });
+  }
+});
+
+app.get('/api/settings', (req, res) => {
+  try {
+    res.json(getBusinessSettings());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/settings', (req, res) => {
+  try {
+    const current = getBusinessSettings();
+    const payload = req.body && typeof req.body === 'object' ? req.body : {};
+    const gstin = payload.gstin === undefined ? current.gstin : normalizeGstin(payload.gstin);
+    if (gstin && !GSTIN_REGEX.test(gstin)) {
+      return res.status(400).json({ error: 'Invalid GSTIN format. Expected 15-character GSTIN (e.g. 33ABEFP8960D1Z7).' });
+    }
+    const derivedStateCode = gstin ? gstin.slice(0, 2) : current.stateCode;
+    const stateCode = String(payload.stateCode || derivedStateCode || '33').trim().padStart(2, '0');
+    const stateName = String(payload.stateName || INDIAN_GST_STATES[stateCode] || current.stateName || '').trim();
+    const nextSettings = {
+      ...current,
+      businessName: String(payload.businessName ?? current.businessName).trim() || current.businessName,
+      email: String(payload.email ?? current.email).trim(),
+      phone: String(payload.phone ?? current.phone).trim(),
+      supportPhone: String(payload.supportPhone ?? current.supportPhone).trim(),
+      gstin: gstin || current.gstin,
+      stateCode,
+      stateName,
+      address: String(payload.address ?? current.address).trim(),
+      upiId: String(payload.upiId ?? current.upiId).trim(),
+      terminalId: String(payload.terminalId ?? current.terminalId).trim().toUpperCase() || current.terminalId,
+      defaultGstRate: parseGstRate(payload.defaultGstRate, current.defaultGstRate),
+      bankName: String(payload.bankName ?? current.bankName).trim(),
+      bankAccountNo: String(payload.bankAccountNo ?? current.bankAccountNo).trim(),
+      bankIfsc: String(payload.bankIfsc ?? current.bankIfsc).trim().toUpperCase(),
+      invoiceTerms: String(payload.invoiceTerms ?? current.invoiceTerms).trim(),
+    };
+
+    db.prepare(`
+      INSERT INTO AppSettings (key, value, updatedAt)
+      VALUES ('businessProfile', ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = CURRENT_TIMESTAMP
+    `).run(JSON.stringify(nextSettings));
+
+    res.json({ success: true, settings: nextSettings });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 app.get('/api/whatsapp-status', (req, res) => {
   res.json({ connected: isWaConnected, qrDataUrl: latestWaQr });
@@ -931,12 +1169,14 @@ app.get('/api/items', (req, res) => {
 
 app.post('/api/items', (req, res) => {
   try {
+    const settings = getBusinessSettings();
     const {
       name,
       sku,
       category = 'General',
+      hsnCode = '',
       price,
-      gstRate = 18,
+      gstRate,
       baseUnit,
       stock = 0,
       minStock = 5,
@@ -946,6 +1186,10 @@ app.post('/api/items', (req, res) => {
       materials = [],
       consumptionQuantity = 1,
     } = req.body;
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      return res.status(400).json({ error: 'Item name is required.' });
+    }
     const id = randomUUID();
     const packageItem = isPackage === true || isPackage === 1;
     const resolvedBaseUnit = packageItem
@@ -965,18 +1209,20 @@ app.post('/api/items', (req, res) => {
     if (packageItem && materialRows.length === 0) {
       return res.status(400).json({ error: 'A package must contain at least one linked item.' });
     }
+    const resolvedGstRate = parseGstRate(gstRate, settings.defaultGstRate);
     db.prepare(
       `
-      INSERT INTO Item (id, name, sku, category, price, gstRate, baseUnit, stock, minStock, stockTracked, isPackage)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO Item (id, name, sku, category, hsnCode, price, gstRate, baseUnit, stock, minStock, stockTracked, isPackage)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `
     ).run(
       id,
-      name,
+      cleanName,
       sku?.trim().toUpperCase() || `SKU-${randomUUID().slice(0, 8).toUpperCase()}`,
-      category,
+      String(category || 'General').trim() || 'General',
+      String(hsnCode || '').trim().toUpperCase(),
       Number(price) || 0,
-      Number(gstRate) || 0,
+      resolvedGstRate,
       resolvedBaseUnit,
       shouldTrackStock ? Math.max(0, Number(stock) || 0) : 0,
       shouldTrackStock ? Math.max(0, Number(minStock) || 0) : 0,
@@ -1032,14 +1278,15 @@ app.post('/api/items/import', (req, res) => {
     let failedItems = 0;
     const affectedSkus = new Set();
 
+    const defaultGstRate = getBusinessSettings().defaultGstRate;
     const importItems = db.transaction(() => {
       const insert = db.prepare(`
-        INSERT INTO Item (id, name, sku, category, price, gstRate, baseUnit, stock, minStock, stockTracked)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO Item (id, name, sku, category, hsnCode, price, gstRate, baseUnit, stock, minStock, stockTracked)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const update = db.prepare(`
         UPDATE Item
-        SET name = ?, category = ?, price = ?, gstRate = ?, baseUnit = ?, stock = ?, minStock = ?, stockTracked = ?
+        SET name = ?, category = ?, hsnCode = ?, price = ?, gstRate = ?, baseUnit = ?, stock = ?, minStock = ?, stockTracked = ?
         WHERE sku = ?
       `);
       const addStock = db.prepare(
@@ -1050,8 +1297,9 @@ app.post('/api/items/import', (req, res) => {
         try {
           const data = item.source;
           const category = String(data.category || 'General').trim() || 'General';
+          const hsnCode = String(data.hsnCode || '').trim().toUpperCase();
           const price = Number(data.price) || 0;
-          const gstRate = Number(data.gstRate) || 18;
+          const gstRate = parseGstRate(data.gstRate, defaultGstRate);
           const baseUnit =
             String(data.baseUnit || (data.stockTracked === false || data.stockTracked === 0 ? 'Other' : 'Pieces')).trim() ||
             'Other';
@@ -1070,6 +1318,7 @@ app.post('/api/items/import', (req, res) => {
               update.run(
                 item.name,
                 category,
+                hsnCode,
                 price,
                 gstRate,
                 baseUnit,
@@ -1086,6 +1335,7 @@ app.post('/api/items/import', (req, res) => {
               item.name,
               item.sku,
               category,
+              hsnCode,
               price,
               gstRate,
               baseUnit,
@@ -1132,7 +1382,7 @@ app.put('/api/items/:id', (req, res) => {
     const currentItem = db.prepare('SELECT * FROM Item WHERE id = ?').get(id);
     if (!currentItem) return res.status(404).json({ error: 'Inventory item not found.' });
     const {
-      name, sku, category, price, gstRate, baseUnit, stock, minStock, stockTracked, isPackage,
+      name, sku, category, hsnCode, price, gstRate, baseUnit, stock, minStock, stockTracked, isPackage,
       materialItemId = null, consumptionQuantity = 1, materials = [],
     } = req.body;
     const relationshipChanged =
@@ -1156,15 +1406,16 @@ app.put('/api/items/:id', (req, res) => {
         : stockTracked !== false && stockTracked !== 0);
     const updateItem = db.transaction(() => {
       db.prepare(`
-        UPDATE Item SET name = ?, sku = ?, category = ?, price = ?, gstRate = ?,
+        UPDATE Item SET name = ?, sku = ?, category = ?, hsnCode = ?, price = ?, gstRate = ?,
           baseUnit = ?, stock = ?, minStock = ?, stockTracked = ?, isPackage = ?
         WHERE id = ?
       `).run(
         name ?? currentItem.name,
         sku ?? currentItem.sku,
         category ?? currentItem.category,
+        hsnCode === undefined ? currentItem.hsnCode || '' : String(hsnCode || '').trim().toUpperCase(),
         price === undefined ? currentItem.price : Number(price) || 0,
-        gstRate === undefined ? currentItem.gstRate : Number(gstRate) || 0,
+        gstRate === undefined ? currentItem.gstRate : parseGstRate(gstRate, currentItem.gstRate ?? 18),
         resolvedBaseUnit,
         shouldTrackStock ? Math.max(0, stock === undefined ? currentItem.stock : Number(stock) || 0) : 0,
         shouldTrackStock ? Math.max(0, minStock === undefined ? currentItem.minStock : Number(minStock) || 0) : 0,
@@ -1225,10 +1476,17 @@ app.get('/api/customers', (req, res) => {
 
 app.post('/api/customers', (req, res) => {
   try {
-    const { name, place = '', phone = '' } = req.body;
+    const { name, place = '', phone = '', gstin = '', stateCode = '' } = req.body;
     if (!name || !name.trim()) {
       return res.status(400).json({ error: 'Customer name is required.' });
     }
+    const cleanGstin = normalizeGstin(gstin);
+    if (cleanGstin && !GSTIN_REGEX.test(cleanGstin)) {
+      return res.status(400).json({ error: 'Invalid customer GSTIN format. Expected 15 characters.' });
+    }
+    const resolvedStateCode = String(
+      stateCode || (cleanGstin ? cleanGstin.slice(0, 2) : '')
+    ).trim();
 
     let cleanPhone = String(phone || '').replace(/\D/g, '');
     if (cleanPhone.length === 10) cleanPhone = `91${cleanPhone}`;
@@ -1244,8 +1502,14 @@ app.post('/api/customers', (req, res) => {
       }
 
       db.prepare(
-        `UPDATE Customer SET name = ?, place = ?, updatedAt = CURRENT_TIMESTAMP WHERE id = ?`
-      ).run(name.trim(), place.trim(), existing.id);
+        `UPDATE Customer SET name = ?, place = ?, gstin = ?, stateCode = ?, updatedAt = CURRENT_TIMESTAMP WHERE id = ?`
+      ).run(
+        name.trim(),
+        place.trim(),
+        cleanGstin || existing.gstin || '',
+        resolvedStateCode || existing.stateCode || '',
+        existing.id
+      );
       const updated = db.prepare('SELECT * FROM Customer WHERE id = ?').get(existing.id);
       const allCustomers = db
         .prepare('SELECT * FROM Customer ORDER BY balance DESC, updatedAt DESC')
@@ -1255,9 +1519,9 @@ app.post('/api/customers', (req, res) => {
 
     const id = randomUUID();
     db.prepare(
-      `INSERT INTO Customer (id, name, place, phone, totalBilled, totalPaid, balance)
-       VALUES (?, ?, ?, ?, 0, 0, 0)`
-    ).run(id, name.trim(), place.trim(), lookupKey);
+      `INSERT INTO Customer (id, name, place, phone, gstin, stateCode, totalBilled, totalPaid, balance)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0)`
+    ).run(id, name.trim(), place.trim(), lookupKey, cleanGstin, resolvedStateCode);
 
     const created = db.prepare('SELECT * FROM Customer WHERE id = ?').get(id);
     const allCustomers = db
@@ -1306,6 +1570,9 @@ app.post('/api/customers/import', (req, res) => {
         const name = String(row?.name || '').trim();
         const place = String(row?.place || '').trim();
         const cleanPhone = normalizePhone(row?.phone);
+        const cleanGstin = normalizeGstin(row?.gstin);
+        const validGstin = !cleanGstin || GSTIN_REGEX.test(cleanGstin) ? cleanGstin : '';
+        const stateCode = String(row?.stateCode || (validGstin ? validGstin.slice(0, 2) : '')).trim();
 
         if (!name) {
           summary.failedRows += 1;
@@ -1330,9 +1597,16 @@ app.post('/api/customers/import', (req, res) => {
 
           db.prepare(
             `UPDATE Customer
-             SET name = ?, place = ?, phone = ?, updatedAt = CURRENT_TIMESTAMP
+             SET name = ?, place = ?, phone = ?, gstin = ?, stateCode = ?, updatedAt = CURRENT_TIMESTAMP
              WHERE id = ?`
-          ).run(name, place, targetPhone, existing.id);
+          ).run(
+            name,
+            place,
+            targetPhone,
+            validGstin || existing.gstin || '',
+            stateCode || existing.stateCode || '',
+            existing.id
+          );
           summary.updatedCustomers += 1;
           continue;
         }
@@ -1346,9 +1620,9 @@ app.post('/api/customers/import', (req, res) => {
 
         db.prepare(
           `INSERT INTO Customer
-           (id, name, place, phone, totalBilled, totalPaid, balance, lastInvoiceNo)
-           VALUES (?, ?, ?, ?, 0, 0, 0, '')`
-        ).run(randomUUID(), name, place, phoneKey);
+           (id, name, place, phone, gstin, stateCode, totalBilled, totalPaid, balance, lastInvoiceNo)
+           VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '')`
+        ).run(randomUUID(), name, place, phoneKey, validGstin, stateCode);
         summary.importedCustomers += 1;
       }
     });
@@ -1365,13 +1639,23 @@ app.post('/api/customers/import', (req, res) => {
 
 app.patch('/api/customers/:id/place', (req, res) => {
   try {
-    const customer = db.prepare('SELECT id FROM Customer WHERE id = ?').get(req.params.id);
+    const customer = db.prepare('SELECT * FROM Customer WHERE id = ?').get(req.params.id);
     if (!customer) return res.status(404).json({ error: 'Customer not found.' });
 
-    const place = String(req.body?.place || '').trim();
+    const place = req.body?.place === undefined ? customer.place || '' : String(req.body.place || '').trim();
+    const cleanGstin =
+      req.body?.gstin === undefined ? customer.gstin || '' : normalizeGstin(req.body.gstin);
+    if (cleanGstin && !GSTIN_REGEX.test(cleanGstin)) {
+      return res.status(400).json({ error: 'Invalid customer GSTIN format.' });
+    }
+    const stateCode =
+      req.body?.stateCode === undefined
+        ? (cleanGstin ? cleanGstin.slice(0, 2) : customer.stateCode || '')
+        : String(req.body.stateCode || '').trim();
+
     db.prepare(
-      'UPDATE Customer SET place = ?, updatedAt = CURRENT_TIMESTAMP WHERE id = ?'
-    ).run(place, req.params.id);
+      'UPDATE Customer SET place = ?, gstin = ?, stateCode = ?, updatedAt = CURRENT_TIMESTAMP WHERE id = ?'
+    ).run(place, cleanGstin, stateCode, req.params.id);
 
     const updated = db.prepare('SELECT * FROM Customer WHERE id = ?').get(req.params.id);
     res.json({ success: true, customer: updated });
@@ -1449,17 +1733,31 @@ app.post('/api/pay-customer-balance', async (req, res) => {
     const allCustomers = db
       .prepare('SELECT * FROM Customer ORDER BY balance DESC, updatedAt DESC')
       .all();
-    const allSales = db
-      .prepare('SELECT * FROM Sale ORDER BY createdAt DESC')
-      .all()
-      .map((s) => ({
+    const formatSaleRecord = (s) => {
+      let parsedItems = [];
+      let parsedTaxBreakdown = [];
+      try { parsedItems = JSON.parse(s.itemsJson || '[]'); } catch {}
+      try { parsedTaxBreakdown = JSON.parse(s.taxBreakdownJson || '[]'); } catch {}
+      return {
         ...s,
+        jobNo: s.jobNo || '',
         grandTotal: s.total,
         paidAmount: s.paidAmount ?? 0,
         balanceAmount: s.balanceAmount ?? s.total,
+        igst: Number(s.igst ?? 0),
+        supplyType: s.supplyType || 'INTRA_STATE',
+        placeOfSupply: s.placeOfSupply || '',
+        customerGstin: s.customerGstin || '',
         date: new Date(s.createdAt).toLocaleString('en-IN'),
-        items: JSON.parse(s.itemsJson || '[]'),
-      }));
+        items: parsedItems,
+        taxBreakdown: parsedTaxBreakdown,
+      };
+    };
+
+    const allSales = db
+      .prepare('SELECT * FROM Sale ORDER BY createdAt DESC')
+      .all()
+      .map(formatSaleRecord);
 
     const updatedCustomer = db.prepare('SELECT * FROM Customer WHERE id = ?').get(customerId);
 
@@ -1483,7 +1781,7 @@ app.get('/api/customers/:id/ledger', (req, res) => {
 
     const billed = db
       .prepare(
-        `SELECT invoiceNo, total AS amount, createdAt AS occurredAt
+        `SELECT invoiceNo, jobNo, total AS amount, createdAt AS occurredAt
          FROM Sale
          WHERE customerPhone = ? OR LOWER(customerName) = LOWER(?)
          ORDER BY createdAt DESC`
@@ -1493,6 +1791,7 @@ app.get('/api/customers/:id/ledger', (req, res) => {
         id: `sale-${entry.invoiceNo}`,
         type: 'billed',
         reference: entry.invoiceNo,
+        jobNo: entry.jobNo || '',
         amount: -Math.abs(Number(entry.amount || 0)),
         occurredAt: entry.occurredAt,
       }));
@@ -1528,16 +1827,26 @@ app.get('/api/sales', (req, res) => {
     res.json(
       sales.map((s) => {
         let parsedItems = [];
+        let parsedTaxBreakdown = [];
         try {
           parsedItems = JSON.parse(s.itemsJson || '[]');
         } catch {}
+        try {
+          parsedTaxBreakdown = JSON.parse(s.taxBreakdownJson || '[]');
+        } catch {}
         return {
           ...s,
+          jobNo: s.jobNo || '',
           grandTotal: s.total,
           paidAmount: s.paidAmount ?? 0,
           balanceAmount: s.balanceAmount ?? s.total,
+          igst: Number(s.igst ?? 0),
+          supplyType: s.supplyType || 'INTRA_STATE',
+          placeOfSupply: s.placeOfSupply || '',
+          customerGstin: s.customerGstin || '',
           date: new Date(s.createdAt).toLocaleString('en-IN'),
           items: parsedItems,
+          taxBreakdown: parsedTaxBreakdown,
         };
       })
     );
@@ -1578,7 +1887,7 @@ function expandBillItems(items) {
         itemId,
         db
           .prepare(
-          `SELECT m.materialItemId, m.quantity, i.name, i.price, i.gstRate, i.isPackage
+          `SELECT m.materialItemId, m.quantity, i.name, i.hsnCode, i.price, i.gstRate, i.isPackage
              FROM ItemMaterial m
              JOIN Item i ON i.id = m.materialItemId
              WHERE m.finishedItemId = ?`
@@ -1600,8 +1909,9 @@ function expandBillItems(items) {
       const child = {
         id: material.materialItemId,
         name: `${material.name} (${packageName})`,
+        hsnCode: material.hsnCode || '',
         price: Number(material.price) || 0,
-        gstRate: Number(material.gstRate ?? 18),
+        gstRate: parseGstRate(material.gstRate, getBusinessSettings().defaultGstRate),
         isPackage: material.isPackage,
         qty: quantity * Number(material.quantity),
         displayOnly: true,
@@ -1677,118 +1987,347 @@ function getStockRequirements(items) {
   return requirements;
 }
 
+const formatSaleResponse = (s) => {
+  let parsedItems = [];
+  let parsedTaxBreakdown = [];
+  try {
+    parsedItems = JSON.parse(s.itemsJson || '[]');
+  } catch {}
+  try {
+    parsedTaxBreakdown = JSON.parse(s.taxBreakdownJson || '[]');
+  } catch {}
+  return {
+    ...s,
+    jobNo: s.jobNo || '',
+    grandTotal: s.total,
+    paidAmount: s.paidAmount ?? 0,
+    balanceAmount: s.balanceAmount ?? s.total,
+    igst: Number(s.igst ?? 0),
+    supplyType: s.supplyType || 'INTRA_STATE',
+    placeOfSupply: s.placeOfSupply || '',
+    customerGstin: s.customerGstin || '',
+    date: new Date(s.createdAt).toLocaleString('en-IN'),
+    items: parsedItems,
+    taxBreakdown: parsedTaxBreakdown,
+  };
+};
+
+function prepareBillPayload(body, businessSettings) {
+  const {
+    jobNo: rawJobNo = '',
+    date,
+    customerName = 'Walk-in Customer',
+    customerPlace = '',
+    customerPhone = '',
+    customerGstin: rawCustomerGstin = '',
+    customerStateCode = '',
+    placeOfSupply: rawPlaceOfSupply = '',
+    supplyType: rawSupplyType = '',
+    items = [],
+    sendWhatsApp = true,
+    storeName = businessSettings.businessName,
+    storeGstin = businessSettings.gstin,
+    storeStateCode = businessSettings.stateCode,
+    storeStateName = businessSettings.stateName,
+    storeAddress = businessSettings.address,
+    storePhone = businessSettings.phone,
+    upiId = businessSettings.upiId,
+    bankName = businessSettings.bankName,
+    bankAccountNo = businessSettings.bankAccountNo,
+    bankIfsc = businessSettings.bankIfsc,
+    invoiceTerms = businessSettings.invoiceTerms,
+  } = body;
+
+  if (!items || items.length === 0) {
+    const err = new Error('Cannot complete an empty bill.');
+    err.status = 400;
+    throw err;
+  }
+
+  const cleanCustomerGstin = normalizeGstin(rawCustomerGstin);
+  if (cleanCustomerGstin && !GSTIN_REGEX.test(cleanCustomerGstin)) {
+    const err = new Error('Invalid customer GSTIN format.');
+    err.status = 400;
+    throw err;
+  }
+
+  const resolvedStoreStateCode = String(
+    storeStateCode || normalizeGstin(storeGstin).slice(0, 2) || '33'
+  ).padStart(2, '0');
+  const resolvedStoreStateName =
+    storeStateName || INDIAN_GST_STATES[resolvedStoreStateCode] || 'Tamil Nadu';
+  const resolvedCustomerStateCode = String(
+    (cleanCustomerGstin ? cleanCustomerGstin.slice(0, 2) : '') ||
+      customerStateCode ||
+      resolvedStoreStateCode
+  ).padStart(2, '0');
+  const supplyType =
+    rawSupplyType === 'INTER_STATE' || rawSupplyType === 'INTRA_STATE'
+      ? rawSupplyType
+      : resolvedCustomerStateCode !== resolvedStoreStateCode
+        ? 'INTER_STATE'
+        : 'INTRA_STATE';
+  const placeOfSupply =
+    String(rawPlaceOfSupply || '').trim() ||
+    `${resolvedCustomerStateCode}-${INDIAN_GST_STATES[resolvedCustomerStateCode] || resolvedStoreStateName}`;
+
+  const defaultGstRate = parseGstRate(businessSettings.defaultGstRate, 18);
+  const billItems = items
+    .filter((item) => !item.displayOnly)
+    .map((item) => ({
+      ...item,
+      gstRate: parseGstRate(item.gstRate, defaultGstRate),
+      hsnCode: String(item.hsnCode || '').trim().toUpperCase(),
+    }));
+
+  if (billItems.length === 0) {
+    const err = new Error('Cannot complete an empty bill.');
+    err.status = 400;
+    throw err;
+  }
+
+  let calcGrandTotal = 0;
+  let calcSubtotal = 0;
+  let calcCgst = 0;
+  let calcSgst = 0;
+  let calcIgst = 0;
+  const rateBuckets = new Map();
+
+  for (const item of billItems) {
+    const lineTotal = (Number(item.price) || 0) * (Number(item.qty) || 1);
+    const rate = item.gstRate;
+    const lineTaxable = rate > 0 ? lineTotal / (1 + rate / 100) : lineTotal;
+    const lineGst = lineTotal - lineTaxable;
+    const lineIgst = supplyType === 'INTER_STATE' ? lineGst : 0;
+    const lineCgst = supplyType === 'INTER_STATE' ? 0 : lineGst / 2;
+    const lineSgst = supplyType === 'INTER_STATE' ? 0 : lineGst / 2;
+
+    calcGrandTotal += lineTotal;
+    calcSubtotal += lineTaxable;
+    calcCgst += lineCgst;
+    calcSgst += lineSgst;
+    calcIgst += lineIgst;
+
+    const bucket = rateBuckets.get(rate) || {
+      rate,
+      taxableAmount: 0,
+      cgst: 0,
+      sgst: 0,
+      igst: 0,
+      totalTax: 0,
+      grossAmount: 0,
+    };
+    bucket.taxableAmount += lineTaxable;
+    bucket.cgst += lineCgst;
+    bucket.sgst += lineSgst;
+    bucket.igst += lineIgst;
+    bucket.totalTax += lineGst;
+    bucket.grossAmount += lineTotal;
+    rateBuckets.set(rate, bucket);
+  }
+
+  calcGrandTotal = roundCurrency(calcGrandTotal);
+  calcSubtotal = roundCurrency(calcSubtotal);
+  calcCgst = roundCurrency(calcCgst);
+  calcSgst = roundCurrency(calcSgst);
+  calcIgst = roundCurrency(calcIgst);
+  const taxBreakdown = [...rateBuckets.values()]
+    .sort((a, b) => a.rate - b.rate)
+    .map((entry) => ({
+      rate: entry.rate,
+      taxableAmount: roundCurrency(entry.taxableAmount),
+      cgst: roundCurrency(entry.cgst),
+      sgst: roundCurrency(entry.sgst),
+      igst: roundCurrency(entry.igst),
+      totalTax: roundCurrency(entry.totalTax),
+      grossAmount: roundCurrency(entry.grossAmount),
+    }));
+
+  let cleanPhone = String(customerPhone || '').replace(/\D/g, '');
+  if (sendWhatsApp) {
+    if (!cleanPhone || cleanPhone.length < 10) {
+      const err = new Error('Please enter a valid 10-digit WhatsApp number, or uncheck WhatsApp sending.');
+      err.status = 400;
+      throw err;
+    }
+    if (!sock || !isWaConnected) {
+      const err = new Error('WhatsApp is not linked! Please link your studio WhatsApp QR first. Bill was NOT marked as completed.');
+      err.status = 503;
+      throw err;
+    }
+  }
+  if (cleanPhone.length === 10) cleanPhone = `91${cleanPhone}`;
+
+  return {
+    jobNo: String(rawJobNo || '').trim(),
+    date: date || new Date().toLocaleDateString('en-IN'),
+    customerName: String(customerName || 'Walk-in Customer').trim() || 'Walk-in Customer',
+    customerPlace: String(customerPlace || '').trim(),
+    cleanPhone: cleanPhone || 'N/A',
+    cleanCustomerGstin,
+    placeOfSupply,
+    supplyType,
+    defaultGstRate,
+    billItems,
+    calcGrandTotal,
+    calcSubtotal,
+    calcCgst,
+    calcSgst,
+    calcIgst,
+    taxBreakdown,
+    sendWhatsApp: Boolean(sendWhatsApp),
+    documentType: body.documentType === 'Sale' ? 'Sale' : 'Estimate',
+    storeName,
+    storeGstin,
+    resolvedStoreStateCode,
+    resolvedStoreStateName,
+    storeAddress,
+    storePhone,
+    upiId,
+    bankName,
+    bankAccountNo,
+    bankIfsc,
+    invoiceTerms,
+  };
+}
+
+function deductStockRequirements(stockRequirements) {
+  for (const [itemId, required] of stockRequirements) {
+    const deduction = db.prepare(
+      `UPDATE Item
+       SET stock = stock - ?
+       WHERE id = ? AND stockTracked = 1
+         AND LOWER(TRIM(baseUnit)) IN ('piece', 'pieces')
+         AND isPackage = 0 AND stock >= ?`
+    ).run(required, itemId, required);
+    if (deduction.changes === 0) {
+      const unavailable = db
+        .prepare('SELECT name, stock, stockTracked, baseUnit, isPackage FROM Item WHERE id = ?')
+        .get(itemId);
+      if (!unavailable) {
+        throw new Error('A linked inventory item no longer exists.');
+      }
+      if (isStockTrackedItem(unavailable)) {
+        throw new Error(
+          `Insufficient stock for "${unavailable.name}". Required: ${required}, Available: ${unavailable.stock}.`
+        );
+      }
+    }
+  }
+}
+
+function restoreStockRequirements(stockRequirements) {
+  for (const [itemId, quantity] of stockRequirements) {
+    db.prepare(
+      `UPDATE Item
+       SET stock = stock + ?
+       WHERE id = ? AND stockTracked = 1
+         AND LOWER(TRIM(baseUnit)) IN ('piece', 'pieces')
+         AND isPackage = 0`
+    ).run(quantity, itemId);
+  }
+}
+
 // --- COMPLETE BILL (GST INCLUDED IN ITEM PRICES) ---
 app.post('/api/complete-bill', async (req, res) => {
   try {
-    const {
-      invoiceNo,
-      date,
-      customerName = 'Walk-in Customer',
-      customerPlace = '',
-      customerPhone = '',
-      items = [],
-      sendWhatsApp = true,
-      storeName = 'PHOTO BOOKS',
-      storeGstin = '33ABEFP8960D1Z7',
-      storeAddress = '10/1.11/1 Parasakthi building upstairs Madrai road, Tirunelveli junction Tirunelveli',
-      storePhone = '8754540404',
-      upiId = 'eazypay.ntb1100092027@icici',
-    } = req.body;
-
-    if (!items || items.length === 0) {
-      return res.status(400).json({ error: 'Cannot complete an empty bill.' });
+    const businessSettings = getBusinessSettings();
+    const invoiceNo = String(req.body?.invoiceNo || '').trim();
+    if (!invoiceNo || invoiceNo.includes('..') || path.isAbsolute(invoiceNo)) {
+      return res.status(400).json({ error: 'A valid invoice number is required.' });
     }
 
-    // Item prices include GST. Extract each item's selected GST rate without increasing the bill total.
-    const billItems = items.filter((item) => !item.displayOnly);
-    const calcGrandTotal = billItems.reduce(
-      (sum, i) => sum + (Number(i.price) || 0) * (Number(i.qty) || 1),
-      0
-    );
-    const calcSubtotal = billItems.reduce((sum, item) => {
-      const lineTotal = (Number(item.price) || 0) * (Number(item.qty) || 1);
-      return sum + lineTotal / (1 + (Number(item.gstRate ?? 18) / 100));
-    }, 0);
-    const calcTotalGst = calcGrandTotal - calcSubtotal;
-    const calcCgst = calcTotalGst / 2;
-    const calcSgst = calcTotalGst / 2;
+    let prepared;
+    try {
+      prepared = prepareBillPayload(req.body || {}, businessSettings);
+    } catch (err) {
+      return res.status(err.status || 400).json({ error: err.message });
+    }
 
-    // 1. Resolve linked requirements and validate all consumed stock before side effects.
+    const existing = db.prepare('SELECT * FROM Sale WHERE invoiceNo = ?').get(invoiceNo);
+    if (existing) {
+      const sameBill =
+        Math.abs(Number(existing.total || 0) - prepared.calcGrandTotal) < 0.01 &&
+        String(existing.customerName || '').trim().toLowerCase() ===
+          prepared.customerName.toLowerCase();
+      if (!sameBill) {
+        return res.status(409).json({
+          error: `Invoice number ${invoiceNo} is already used by another bill. Refresh the preview to get the next invoice number.`,
+        });
+      }
+    }
+
     let stockRequirements;
     let savedItems;
     try {
-      stockRequirements = getStockRequirements(billItems);
-      savedItems = expandBillItems(billItems);
+      stockRequirements = getStockRequirements(prepared.billItems);
+      savedItems = expandBillItems(prepared.billItems);
     } catch (err) {
       return res.status(400).json({ error: err.message });
     }
-    for (const [itemId, required] of stockRequirements) {
-      const material = db.prepare(
-        'SELECT id, name, stock, stockTracked, baseUnit, isPackage FROM Item WHERE id = ?'
-      ).get(itemId);
-      if (!material) {
-        return res.status(400).json({ error: 'A linked inventory item no longer exists.' });
-      }
-      if (isStockTrackedItem(material) && material.stock < required) {
+    if (!existing) {
+      for (const [itemId, required] of stockRequirements) {
+        const material = db.prepare(
+          'SELECT id, name, stock, stockTracked, baseUnit, isPackage FROM Item WHERE id = ?'
+        ).get(itemId);
+        if (!material) {
+          return res.status(400).json({ error: 'A linked inventory item no longer exists.' });
+        }
+        if (isStockTrackedItem(material) && material.stock < required) {
           return res.status(400).json({
             error: `Insufficient stock for "${material.name}". Required: ${required}, Available: ${material.stock}.`,
           });
+        }
       }
     }
 
-    // 2. Validate WhatsApp if enabled
-    let cleanPhone = String(customerPhone || '').replace(/\D/g, '');
-    if (sendWhatsApp) {
-      if (!cleanPhone || cleanPhone.length < 10) {
-        return res.status(400).json({
-          error: 'Please enter a valid 10-digit WhatsApp number, or uncheck WhatsApp sending.',
-        });
-      }
-      if (!sock || !isWaConnected) {
-        return res.status(503).json({
-          error:
-            'WhatsApp is not linked! Please link your studio WhatsApp QR first. Bill was NOT marked as completed.',
-        });
-      }
-    }
-
-    if (cleanPhone.length === 10) cleanPhone = `91${cleanPhone}`;
-
-    // 3. Generate UPI QR Code & PDF
-    const upiUri = `upi://pay?pa=${encodeURIComponent(String(upiId).trim())}&pn=${encodeURIComponent(storeName)}&am=${calcGrandTotal.toFixed(2)}&cu=INR`;
+    const upiUri = `upi://pay?pa=${encodeURIComponent(String(prepared.upiId).trim())}&pn=${encodeURIComponent(prepared.storeName)}&am=${prepared.calcGrandTotal.toFixed(2)}&cu=INR`;
     const qrBuffer = await QRCode.toBuffer(upiUri, { width: 300, margin: 1 });
 
     const pdfBuffer = await buildInvoicePdfBuffer(
       {
         invoiceNo,
-        documentType: req.body.documentType === 'Sale' ? 'Sale' : 'Estimate',
-        date: date || new Date().toLocaleDateString('en-IN'),
-        customerName,
-        customerPlace,
-        customerPhone: cleanPhone || 'N/A',
+        jobNo: prepared.jobNo,
+        documentType: prepared.documentType,
+        date: prepared.date,
+        customerName: prepared.customerName,
+        customerPlace: prepared.customerPlace,
+        customerPhone: prepared.cleanPhone,
+        customerGstin: prepared.cleanCustomerGstin,
+        placeOfSupply: prepared.placeOfSupply,
+        supplyType: prepared.supplyType,
+        defaultGstRate: prepared.defaultGstRate,
         items: savedItems,
-        subtotal: calcSubtotal,
-        cgst: calcCgst,
-        sgst: calcSgst,
-        total: calcGrandTotal,
-        storeName,
-        storeGstin,
-        storeAddress,
-        storePhone,
-        upiId,
+        subtotal: prepared.calcSubtotal,
+        cgst: prepared.calcCgst,
+        sgst: prepared.calcSgst,
+        igst: prepared.calcIgst,
+        total: prepared.calcGrandTotal,
+        storeName: prepared.storeName,
+        storeGstin: prepared.storeGstin,
+        storeStateCode: prepared.resolvedStoreStateCode,
+        storeStateName: prepared.resolvedStoreStateName,
+        storeAddress: prepared.storeAddress,
+        storePhone: prepared.storePhone,
+        upiId: prepared.upiId,
+        bankName: prepared.bankName,
+        bankAccountNo: prepared.bankAccountNo,
+        bankIfsc: prepared.bankIfsc,
+        invoiceTerms: prepared.invoiceTerms,
       },
       qrBuffer
     );
 
-    // 4. Save PDF to Archive Folder
     const pdfFileName = `${invoiceNo}.pdf`;
-    const fullPdfPath = path.join(archiveDir, pdfFileName);
+    const fullPdfPath = path.resolve(archiveDir, pdfFileName);
+    const resolvedArchiveDir = path.resolve(archiveDir);
+    if (!fullPdfPath.startsWith(resolvedArchiveDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid invoice path.' });
+    }
     fs.mkdirSync(path.dirname(fullPdfPath), { recursive: true });
     fs.writeFileSync(fullPdfPath, pdfBuffer);
     const publicPdfUrl = `/archives/${pdfFileName}`;
 
-    // 5. Commit Sale & Update Customer
-    const existing = db.prepare('SELECT * FROM Sale WHERE invoiceNo = ?').get(invoiceNo);
     let savedSale = existing;
     let billingCompleted = Boolean(existing);
 
@@ -1797,49 +2336,43 @@ app.post('/api/complete-bill', async (req, res) => {
       const executeCheckout = db.transaction(() => {
         db.prepare(
           `
-          INSERT INTO Sale (id, invoiceNo, customerName, customerPlace, customerPhone, subtotal, total, cgst, sgst, itemsJson, pdfPath, documentType, synced)
-          VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1)
+          INSERT INTO Sale (
+            id, invoiceNo, jobNo, customerName, customerPlace, customerPhone,
+            customerGstin, placeOfSupply, supplyType,
+            subtotal, total, paidAmount, balanceAmount,
+            cgst, sgst, igst, taxBreakdownJson, itemsJson, pdfPath, documentType, synced
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0)
         `
         ).run(
           saleId,
           invoiceNo,
-          customerName,
-          customerPlace,
-          cleanPhone || 'N/A',
-          calcSubtotal,
-          calcGrandTotal,
-          calcGrandTotal,
-          calcCgst,
-          calcSgst,
+          prepared.jobNo,
+          prepared.customerName,
+          prepared.customerPlace,
+          prepared.cleanPhone,
+          prepared.cleanCustomerGstin,
+          prepared.placeOfSupply,
+          prepared.supplyType,
+          prepared.calcSubtotal,
+          prepared.calcGrandTotal,
+          prepared.calcGrandTotal,
+          prepared.calcCgst,
+          prepared.calcSgst,
+          prepared.calcIgst,
+          JSON.stringify(prepared.taxBreakdown),
           JSON.stringify(savedItems),
           publicPdfUrl,
-          req.body.documentType === 'Sale' ? 'Sale' : 'Estimate'
+          prepared.documentType
         );
 
-        for (const [itemId, required] of stockRequirements) {
-          const deduction = db.prepare(
-            `UPDATE Item
-             SET stock = stock - ?
-             WHERE id = ? AND stockTracked = 1
-               AND LOWER(TRIM(baseUnit)) IN ('piece', 'pieces')
-               AND isPackage = 0 AND stock >= ?`
-          ).run(required, itemId, required);
-          if (deduction.changes === 0) {
-            const unavailable = db
-              .prepare('SELECT name, stock, stockTracked, baseUnit, isPackage FROM Item WHERE id = ?')
-              .get(itemId);
-            if (!unavailable) {
-              throw new Error('A linked inventory item no longer exists.');
-            }
-            if (isStockTrackedItem(unavailable)) {
-              throw new Error(
-                `Insufficient stock for "${unavailable.name}". Required: ${required}, Available: ${unavailable.stock}.`
-              );
-            }
-          }
-        }
-
-        syncCustomerRecord(customerName, customerPlace, cleanPhone || 'N/A', invoiceNo);
+        deductStockRequirements(stockRequirements);
+        syncCustomerRecord(
+          prepared.customerName,
+          prepared.customerPlace,
+          prepared.cleanPhone,
+          invoiceNo
+        );
       });
 
       executeCheckout();
@@ -1858,22 +2391,25 @@ app.post('/api/complete-bill', async (req, res) => {
     const updatedItems = getItemsWithMaterials();
     res.json({
       success: true,
-      sale: savedSale,
+      sale: formatSaleResponse(savedSale),
       customers: allCustomers,
       items: updatedItems,
       deductedMaterialIds: [...stockRequirements.keys()],
       pdfUrl: publicPdfUrl,
       googleDrivePending: true,
-      whatsappPending: Boolean(sendWhatsApp),
-      message: sendWhatsApp
-        ? `${req.body.documentType === 'Sale' ? 'Sale bill' : 'Estimate'} #${invoiceNo} saved and will be sent to WhatsApp after printing, and added to ${customerName}'s pending balance!`
-        : `${req.body.documentType === 'Sale' ? 'Sale bill' : 'Estimate'} #${invoiceNo} confirmed and added to ${customerName}'s pending balance!`,
+      whatsappPending: prepared.sendWhatsApp,
+      message: prepared.sendWhatsApp
+        ? `${prepared.documentType === 'Sale' ? 'Sale bill' : 'Estimate'} #${invoiceNo} saved and will be sent to WhatsApp after printing, and added to ${prepared.customerName}'s pending balance!`
+        : `${prepared.documentType === 'Sale' ? 'Sale bill' : 'Estimate'} #${invoiceNo} confirmed and added to ${prepared.customerName}'s pending balance!`,
     });
 
     setImmediate(async () => {
       try {
-        const driveUrl = await uploadPdfToGoogleDrive(fullPdfPath, invoiceNo, date);
+        const driveUrl = await uploadPdfToGoogleDrive(fullPdfPath, invoiceNo, prepared.date);
         if (driveUrl) {
+          try {
+            db.prepare('UPDATE Sale SET synced = 1 WHERE invoiceNo = ?').run(invoiceNo);
+          } catch {}
           console.log(`PDF uploaded for ${invoiceNo}: ${driveUrl}`);
         } else {
           console.warn(`Google Drive PDF upload skipped for ${invoiceNo}.`);
@@ -1886,6 +2422,193 @@ app.post('/api/complete-bill', async (req, res) => {
     console.error('Complete bill error:', err);
     res.status(500).json({
       error: `Process failed: ${err.message}. Nothing was deducted or saved to the database.`,
+    });
+  }
+});
+
+// --- EDIT AN EXISTING BILL (ATOMIC STOCK DELTA, LEDGER & PDF UPDATE) ---
+app.put('/api/sales/:id', async (req, res) => {
+  try {
+    const existingSale = db.prepare('SELECT * FROM Sale WHERE id = ?').get(req.params.id);
+    if (!existingSale) {
+      return res.status(404).json({ error: 'Bill not found.' });
+    }
+
+    const businessSettings = getBusinessSettings();
+    let prepared;
+    try {
+      prepared = prepareBillPayload(req.body || {}, businessSettings);
+    } catch (err) {
+      return res.status(err.status || 400).json({ error: err.message });
+    }
+
+    const invoiceNo = existingSale.invoiceNo;
+    let oldItems = [];
+    try {
+      oldItems = JSON.parse(existingSale.itemsJson || '[]').filter((item) => !item.displayOnly);
+    } catch {}
+
+    let oldStockRequirements;
+    let newStockRequirements;
+    let savedItems;
+    try {
+      oldStockRequirements = getStockRequirements(oldItems);
+      newStockRequirements = getStockRequirements(prepared.billItems);
+      savedItems = expandBillItems(prepared.billItems);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+
+    const existingPaid = Number(existingSale.paidAmount || 0);
+    const nextBalance = Math.max(0, roundCurrency(prepared.calcGrandTotal - existingPaid));
+
+    const upiUri = `upi://pay?pa=${encodeURIComponent(String(prepared.upiId).trim())}&pn=${encodeURIComponent(prepared.storeName)}&am=${prepared.calcGrandTotal.toFixed(2)}&cu=INR`;
+    const qrBuffer = await QRCode.toBuffer(upiUri, { width: 300, margin: 1 });
+    const billDisplayDate =
+      req.body?.date || new Date(existingSale.createdAt).toLocaleDateString('en-IN');
+
+    const pdfBuffer = await buildInvoicePdfBuffer(
+      {
+        invoiceNo,
+        jobNo: prepared.jobNo,
+        documentType: prepared.documentType,
+        date: billDisplayDate,
+        customerName: prepared.customerName,
+        customerPlace: prepared.customerPlace,
+        customerPhone: prepared.cleanPhone,
+        customerGstin: prepared.cleanCustomerGstin,
+        placeOfSupply: prepared.placeOfSupply,
+        supplyType: prepared.supplyType,
+        defaultGstRate: prepared.defaultGstRate,
+        items: savedItems,
+        subtotal: prepared.calcSubtotal,
+        cgst: prepared.calcCgst,
+        sgst: prepared.calcSgst,
+        igst: prepared.calcIgst,
+        total: prepared.calcGrandTotal,
+        storeName: prepared.storeName,
+        storeGstin: prepared.storeGstin,
+        storeStateCode: prepared.resolvedStoreStateCode,
+        storeStateName: prepared.resolvedStoreStateName,
+        storeAddress: prepared.storeAddress,
+        storePhone: prepared.storePhone,
+        upiId: prepared.upiId,
+        bankName: prepared.bankName,
+        bankAccountNo: prepared.bankAccountNo,
+        bankIfsc: prepared.bankIfsc,
+        invoiceTerms: prepared.invoiceTerms,
+      },
+      qrBuffer
+    );
+
+    const pdfFileName = `${invoiceNo}.pdf`;
+    const fullPdfPath = path.resolve(archiveDir, pdfFileName);
+    const resolvedArchiveDir = path.resolve(archiveDir);
+    if (!fullPdfPath.startsWith(resolvedArchiveDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid invoice path.' });
+    }
+    fs.mkdirSync(path.dirname(fullPdfPath), { recursive: true });
+    fs.writeFileSync(fullPdfPath, pdfBuffer);
+    const publicPdfUrl = `/archives/${pdfFileName}`;
+
+    const executeUpdate = db.transaction(() => {
+      restoreStockRequirements(oldStockRequirements);
+      deductStockRequirements(newStockRequirements);
+
+      db.prepare(
+        `
+        UPDATE Sale
+        SET jobNo = ?,
+            customerName = ?,
+            customerPlace = ?,
+            customerPhone = ?,
+            customerGstin = ?,
+            placeOfSupply = ?,
+            supplyType = ?,
+            subtotal = ?,
+            total = ?,
+            balanceAmount = ?,
+            cgst = ?,
+            sgst = ?,
+            igst = ?,
+            taxBreakdownJson = ?,
+            itemsJson = ?,
+            pdfPath = ?,
+            documentType = ?,
+            synced = 0
+        WHERE id = ?
+      `
+      ).run(
+        prepared.jobNo,
+        prepared.customerName,
+        prepared.customerPlace,
+        prepared.cleanPhone,
+        prepared.cleanCustomerGstin,
+        prepared.placeOfSupply,
+        prepared.supplyType,
+        prepared.calcSubtotal,
+        prepared.calcGrandTotal,
+        nextBalance,
+        prepared.calcCgst,
+        prepared.calcSgst,
+        prepared.calcIgst,
+        JSON.stringify(prepared.taxBreakdown),
+        JSON.stringify(savedItems),
+        publicPdfUrl,
+        prepared.documentType,
+        existingSale.id
+      );
+
+      syncCustomerRecord(
+        existingSale.customerName,
+        existingSale.customerPlace || '',
+        existingSale.customerPhone || 'N/A',
+        ''
+      );
+      syncCustomerRecord(
+        prepared.customerName,
+        prepared.customerPlace,
+        prepared.cleanPhone,
+        invoiceNo
+      );
+    });
+
+    executeUpdate();
+    const updatedSale = db.prepare('SELECT * FROM Sale WHERE id = ?').get(existingSale.id);
+    const allCustomers = db
+      .prepare('SELECT * FROM Customer ORDER BY balance DESC, updatedAt DESC')
+      .all();
+    const updatedItems = getItemsWithMaterials();
+
+    res.json({
+      success: true,
+      sale: formatSaleResponse(updatedSale),
+      customers: allCustomers,
+      items: updatedItems,
+      deductedMaterialIds: [...newStockRequirements.keys()],
+      pdfUrl: publicPdfUrl,
+      googleDrivePending: true,
+      whatsappPending: prepared.sendWhatsApp,
+      message: `${prepared.documentType === 'Sale' ? 'Sale bill' : 'Estimate'} #${invoiceNo} updated cleanly.`,
+    });
+
+    setImmediate(async () => {
+      try {
+        const driveUrl = await uploadPdfToGoogleDrive(fullPdfPath, invoiceNo, billDisplayDate);
+        if (driveUrl) {
+          try {
+            db.prepare('UPDATE Sale SET synced = 1 WHERE id = ?').run(existingSale.id);
+          } catch {}
+          console.log(`Updated PDF uploaded for ${invoiceNo}: ${driveUrl}`);
+        }
+      } catch (driveError) {
+        console.error(`Google Drive PDF re-upload failed for ${invoiceNo}:`, driveError);
+      }
+    });
+  } catch (err) {
+    console.error('Update bill error:', err);
+    res.status(500).json({
+      error: `Update failed: ${err.message}. Existing bill and stock were left unchanged.`,
     });
   }
 });
@@ -1925,34 +2648,217 @@ const logDailyExport = (message) => {
   }
 };
 
-const runDailyGoogleDriveExports = async (snapshotDate = new Date()) => {
-  let succeeded = true;
+const getStoredBackupStatus = () => {
   try {
-    const balanceFileId = await uploadCustomerBalancesToGoogleDrive(snapshotDate);
-    if (balanceFileId) {
-      logDailyExport('6 PM customer balance snapshot uploaded to Google Drive.');
-    } else {
-      succeeded = false;
-      logDailyExport('6 PM customer balance snapshot was not uploaded.');
-    }
-  } catch (balanceError) {
-    succeeded = false;
-    logDailyExport(`6 PM Google Drive customer balance export failed: ${balanceError.message}`);
+    const row = db.prepare("SELECT value FROM AppSettings WHERE key = 'backupStatus'").get();
+    if (!row) return {};
+    const parsed = JSON.parse(row.value);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
   }
+};
 
+const saveStoredBackupStatus = (patch) => {
+  const next = { ...getStoredBackupStatus(), ...patch };
   try {
-    const backupId = await uploadDatabaseBackupToGoogleDrive(snapshotDate);
-    if (backupId) {
-      logDailyExport('6 PM database backup uploaded to Google Drive.');
-    } else {
-      succeeded = false;
-      logDailyExport('6 PM database backup was not uploaded.');
-    }
-  } catch (backupError) {
-    succeeded = false;
-    logDailyExport(`6 PM Google Drive database backup failed: ${backupError.message}`);
+    db.prepare(`
+      INSERT INTO AppSettings (key, value, updatedAt)
+      VALUES ('backupStatus', ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = CURRENT_TIMESTAMP
+    `).run(JSON.stringify(next));
+  } catch (err) {
+    console.error('Unable to persist backup status:', err.message);
   }
-  return succeeded;
+  return next;
+};
+
+const getBackupStatusSummary = () => {
+  const stored = getStoredBackupStatus();
+  const pendingPdfCount = Number(
+    db.prepare('SELECT COUNT(*) AS count FROM Sale WHERE synced = 0').get()?.count || 0
+  );
+  const totalSalesCount = Number(
+    db.prepare('SELECT COUNT(*) AS count FROM Sale').get()?.count || 0
+  );
+  const lastSuccessMs = stored.lastSuccessAt ? Date.parse(stored.lastSuccessAt) : NaN;
+  const ageHours = Number.isFinite(lastSuccessMs)
+    ? (Date.now() - lastSuccessMs) / (1000 * 60 * 60)
+    : null;
+  const isOverdue =
+    totalSalesCount > 0 && (!Number.isFinite(lastSuccessMs) || ageHours > 24);
+  const hasError = Boolean(stored.lastError);
+  const hasWarning = hasError || pendingPdfCount > 0 || isOverdue;
+
+  return {
+    lastSuccessAt: stored.lastSuccessAt || null,
+    lastAttemptAt: stored.lastAttemptAt || null,
+    lastError: stored.lastError || '',
+    lastTrigger: stored.lastTrigger || '',
+    pendingPdfCount,
+    totalSalesCount,
+    isOverdue,
+    hasWarning,
+    webhookConfigured: Boolean(GOOGLE_SCRIPT_WEBHOOK_URL),
+  };
+};
+
+let activePdfSyncPromise = null;
+const syncPendingDrivePdfs = async () => {
+  if (!GOOGLE_SCRIPT_WEBHOOK_URL) return { synced: 0, failed: 0 };
+  if (activePdfSyncPromise) return activePdfSyncPromise;
+
+  activePdfSyncPromise = (async () => {
+    let synced = 0;
+    let failed = 0;
+    let lastSyncError = '';
+
+    try {
+      const unsyncedSales = db
+        .prepare('SELECT * FROM Sale WHERE synced = 0 ORDER BY createdAt ASC')
+        .all();
+      if (unsyncedSales.length === 0) return { synced: 0, failed: 0 };
+
+      const businessSettings = getBusinessSettings();
+      for (const sale of unsyncedSales) {
+        try {
+          const pdfFileName = `${sale.invoiceNo}.pdf`;
+          const fullPdfPath = path.resolve(archiveDir, pdfFileName);
+          const resolvedArchiveDir = path.resolve(archiveDir);
+          if (!fullPdfPath.startsWith(resolvedArchiveDir + path.sep)) {
+            continue;
+          }
+
+          const billDate = sale.createdAt
+            ? new Date(sale.createdAt).toLocaleDateString('en-IN')
+            : new Date().toLocaleDateString('en-IN');
+
+          if (!fs.existsSync(fullPdfPath)) {
+            let parsedItems = [];
+            try {
+              parsedItems = JSON.parse(sale.itemsJson || '[]');
+            } catch {}
+            const upiUri = `upi://pay?pa=${encodeURIComponent(String(businessSettings.upiId).trim())}&pn=${encodeURIComponent(businessSettings.businessName)}&am=${Number(sale.total || 0).toFixed(2)}&cu=INR`;
+            const qrBuffer = await QRCode.toBuffer(upiUri, { width: 300, margin: 1 });
+            const pdfBuffer = await buildInvoicePdfBuffer(
+              {
+                invoiceNo: sale.invoiceNo,
+                jobNo: sale.jobNo || '',
+                documentType: sale.documentType || 'Estimate',
+                date: billDate,
+                customerName: sale.customerName || 'Walk-in Customer',
+                customerPlace: sale.customerPlace || '',
+                customerPhone: sale.customerPhone || 'N/A',
+                customerGstin: sale.customerGstin || '',
+                placeOfSupply: sale.placeOfSupply || '',
+                supplyType: sale.supplyType || 'INTRA_STATE',
+                defaultGstRate: businessSettings.defaultGstRate,
+                items: parsedItems,
+                subtotal: Number(sale.subtotal || 0),
+                cgst: Number(sale.cgst || 0),
+                sgst: Number(sale.sgst || 0),
+                igst: Number(sale.igst || 0),
+                total: Number(sale.total || 0),
+                storeName: businessSettings.businessName,
+                storeGstin: businessSettings.gstin,
+                storeStateCode: businessSettings.stateCode,
+                storeStateName: businessSettings.stateName,
+                storeAddress: businessSettings.address,
+                storePhone: businessSettings.phone,
+                upiId: businessSettings.upiId,
+                bankName: businessSettings.bankName,
+                bankAccountNo: businessSettings.bankAccountNo,
+                bankIfsc: businessSettings.bankIfsc,
+                invoiceTerms: businessSettings.invoiceTerms,
+              },
+              qrBuffer
+            );
+            fs.mkdirSync(path.dirname(fullPdfPath), { recursive: true });
+            fs.writeFileSync(fullPdfPath, pdfBuffer);
+          }
+
+          const driveUrl = await uploadPdfToGoogleDrive(fullPdfPath, sale.invoiceNo, billDate);
+          if (driveUrl) {
+            db.prepare('UPDATE Sale SET synced = 1 WHERE id = ?').run(sale.id);
+            synced += 1;
+            console.log(`Synced pending PDF for ${sale.invoiceNo} to Google Drive.`);
+          } else {
+            failed += 1;
+          }
+        } catch (err) {
+          failed += 1;
+          lastSyncError = err.message;
+          console.warn(`Retry PDF sync failed for ${sale.invoiceNo}:`, err.message);
+        }
+      }
+    } finally {
+      activePdfSyncPromise = null;
+    }
+
+    return { synced, failed, lastSyncError };
+  })();
+
+  return activePdfSyncPromise;
+};
+
+let activeBackupPromise = null;
+const runDailyGoogleDriveExports = async (snapshotDate = new Date(), trigger = 'scheduled') => {
+  if (activeBackupPromise) return activeBackupPromise;
+
+  activeBackupPromise = (async () => {
+    const attemptAt = new Date().toISOString();
+    let succeeded = true;
+    const errors = [];
+
+    const pdfSyncResult = await syncPendingDrivePdfs();
+    if (pdfSyncResult.failed > 0 && pdfSyncResult.lastSyncError) {
+      errors.push(`Pending PDF sync (${pdfSyncResult.failed} failed): ${pdfSyncResult.lastSyncError}`);
+    }
+
+    try {
+      const balanceFileId = await uploadCustomerBalancesToGoogleDrive(snapshotDate);
+      if (balanceFileId) {
+        logDailyExport(`Customer balance snapshot (${trigger}) uploaded to Google Drive.`);
+      } else {
+        succeeded = false;
+        errors.push('Customer balance snapshot was not uploaded.');
+        logDailyExport(`Customer balance snapshot (${trigger}) was not uploaded.`);
+      }
+    } catch (balanceError) {
+      succeeded = false;
+      errors.push(`Balances: ${balanceError.message}`);
+      logDailyExport(`Google Drive customer balance export (${trigger}) failed: ${balanceError.message}`);
+    }
+
+    try {
+      const backupId = await uploadDatabaseBackupToGoogleDrive(snapshotDate);
+      if (backupId) {
+        logDailyExport(`Database backup (${trigger}) uploaded to Google Drive.`);
+      } else {
+        succeeded = false;
+        errors.push('Database backup was not uploaded.');
+        logDailyExport(`Database backup (${trigger}) was not uploaded.`);
+      }
+    } catch (backupError) {
+      succeeded = false;
+      errors.push(`Database: ${backupError.message}`);
+      logDailyExport(`Google Drive database backup (${trigger}) failed: ${backupError.message}`);
+    }
+
+    saveStoredBackupStatus({
+      lastAttemptAt: attemptAt,
+      lastTrigger: trigger,
+      ...(succeeded
+        ? { lastSuccessAt: new Date().toISOString(), lastError: '' }
+        : { lastError: errors.join(' | ') }),
+    });
+
+    return succeeded;
+  })().finally(() => {
+    activeBackupPromise = null;
+  });
+
+  return activeBackupPromise;
 };
 
 const scheduleDailyGoogleDriveExports = () => {
@@ -1962,14 +2868,14 @@ const scheduleDailyGoogleDriveExports = () => {
   if (nextRun <= now) nextRun.setDate(nextRun.getDate() + 1);
 
   setTimeout(async () => {
-    await runDailyGoogleDriveExports(new Date());
+    await runDailyGoogleDriveExports(new Date(), 'scheduled');
     scheduleDailyGoogleDriveExports();
   }, nextRun.getTime() - now.getTime());
 };
 
 if (process.env.RUN_SCHEDULED_DRIVE_EXPORTS === '1') {
   try {
-    const succeeded = await runDailyGoogleDriveExports(new Date());
+    const succeeded = await runDailyGoogleDriveExports(new Date(), 'scheduled');
     if (!succeeded) process.exitCode = 1;
   } catch (error) {
     logDailyExport(`6 PM Google Drive export failed: ${error.message}`);
@@ -1982,6 +2888,14 @@ if (process.env.RUN_SCHEDULED_DRIVE_EXPORTS === '1') {
   const server = app.listen(PORT, () => console.log('Backend running on port ' + PORT));
   if (process.env.EXTERNAL_DAILY_EXPORT_SCHEDULER !== '1') {
     scheduleDailyGoogleDriveExports();
+  }
+  if (process.env.DISABLE_BACKGROUND_SYNC !== '1') {
+    setTimeout(() => {
+      syncPendingDrivePdfs().catch((err) => console.warn('Initial PDF sync error:', err.message));
+    }, 5000);
+    setInterval(() => {
+      syncPendingDrivePdfs().catch((err) => console.warn('Periodic PDF sync error:', err.message));
+    }, 3 * 60 * 1000);
   }
   server.on('error', (err) => console.error('Server error:', err));
 }

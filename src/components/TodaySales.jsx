@@ -11,9 +11,9 @@ import {
   Wallet,
   CalendarRange,
   FileSpreadsheet,
-  BarChart3,
   Filter,
 } from 'lucide-react';
+import { getLocalDateKey, getLocalMonthKey, parseSaleDateObject } from '../utils/gst';
 
 function MetricCard({ label, value, detail, icon: Icon, tone }) {
   const tones = {
@@ -36,36 +36,6 @@ function MetricCard({ label, value, detail, icon: Icon, tone }) {
       <p className="mt-1 text-xs text-gray-400">{detail}</p>
     </div>
   );
-}
-
-function parseSaleDate(sale) {
-  const dateText = String(sale.date || '');
-  const localizedMatch = dateText.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
-  if (localizedMatch) {
-    const [, day, month, year] = localizedMatch;
-    const localizedDate = new Date(`${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T00:00:00`);
-    if (!Number.isNaN(localizedDate.getTime())) return localizedDate;
-  }
-
-  if (dateText) {
-    const parsedDate = new Date(dateText);
-    if (!Number.isNaN(parsedDate.getTime())) return parsedDate;
-  }
-
-  if (sale.createdAt) {
-    const createdAt = new Date(sale.createdAt);
-    if (!Number.isNaN(createdAt.getTime())) return createdAt;
-  }
-
-  return null;
-}
-
-function getLocalDateKey(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
-
-function getLocalMonthKey(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 }
 
 function formatDateKey(dateKey) {
@@ -92,10 +62,10 @@ function getVisibleInvoiceItems(items) {
   });
 }
 
-export default function TodaySales({ sales = [] }) {
+export default function TodaySales({ sales = [], openPage }) {
   const [selectedSale, setSelectedSale] = useState(null);
   const [selectedMonth, setSelectedMonth] = useState(() => getLocalMonthKey(new Date()));
-  const [selectedCategory, setSelectedCategory] = useState('All categories');
+  const [documentFilter, setDocumentFilter] = useState('all'); // 'all' | 'Sale' | 'Estimate'
   const [periodView, setPeriodView] = useState('month');
   const [ledgerSearch, setLedgerSearch] = useState('');
   const [todayDateKey, setTodayDateKey] = useState(() => getLocalDateKey(new Date()));
@@ -107,7 +77,7 @@ export default function TodaySales({ sales = [] }) {
   const availableMonths = useMemo(() => {
     const months = new Set([selectedMonth]);
     sales.forEach((sale) => {
-      const parsedDate = parseSaleDate(sale);
+      const parsedDate = parseSaleDateObject(sale);
       if (parsedDate) {
         months.add(getLocalMonthKey(parsedDate));
       }
@@ -118,7 +88,7 @@ export default function TodaySales({ sales = [] }) {
   const monthSales = useMemo(
     () =>
       sales.filter((sale) => {
-        const parsedDate = parseSaleDate(sale);
+        const parsedDate = parseSaleDateObject(sale);
         return parsedDate
           ? getLocalMonthKey(parsedDate) === selectedMonth
           : false;
@@ -127,122 +97,69 @@ export default function TodaySales({ sales = [] }) {
   );
 
   const filteredSales = useMemo(() => {
-    if (periodView === 'month') return monthSales;
-    if (periodView === 'custom') {
-      if (!rangeStartDate || !rangeEndDate || rangeStartDate > rangeEndDate) return [];
-      return sales.filter((sale) => {
-        const parsedDate = parseSaleDate(sale);
-        const dateKey = parsedDate ? getLocalDateKey(parsedDate) : '';
-        return dateKey >= rangeStartDate && dateKey <= rangeEndDate;
-      });
-    }
+    const periodMatches =
+      periodView === 'month'
+        ? monthSales
+        : periodView === 'custom'
+          ? !rangeStartDate || !rangeEndDate || rangeStartDate > rangeEndDate
+            ? []
+            : sales.filter((sale) => {
+                const parsedDate = parseSaleDateObject(sale);
+                const dateKey = parsedDate ? getLocalDateKey(parsedDate) : '';
+                return dateKey >= rangeStartDate && dateKey <= rangeEndDate;
+              })
+          : sales.filter((sale) => {
+              const parsedDate = parseSaleDateObject(sale);
+              return parsedDate ? getLocalDateKey(parsedDate) === todayDateKey : false;
+            });
 
-    return sales.filter((sale) => {
-      const parsedDate = parseSaleDate(sale);
-      return parsedDate ? getLocalDateKey(parsedDate) === todayDateKey : false;
-    });
-  }, [sales, monthSales, periodView, todayDateKey, rangeStartDate, rangeEndDate]);
-
-  const categoryOptions = useMemo(() => {
-    const categories = new Set();
-    filteredSales.forEach((sale) => {
-      (Array.isArray(sale.items) ? sale.items : []).forEach((item) => {
-        categories.add(item.category || 'Uncategorized');
-      });
-    });
-    return ['All categories', ...[...categories].sort()];
-  }, [filteredSales]);
-
-  const categorySales = useMemo(() => {
-    if (selectedCategory === 'All categories') return filteredSales;
-    return filteredSales.filter((sale) =>
-      (Array.isArray(sale.items) ? sale.items : []).some(
-        (item) => (item.category || 'Uncategorized') === selectedCategory
-      )
-    );
-  }, [filteredSales, selectedCategory]);
+    if (documentFilter === 'all') return periodMatches;
+    return periodMatches.filter((sale) => (sale.documentType || 'Estimate') === documentFilter);
+  }, [sales, monthSales, periodView, todayDateKey, rangeStartDate, rangeEndDate, documentFilter]);
 
   const ledgerSales = useMemo(() => {
     const query = ledgerSearch.trim().toLowerCase();
-    if (!query) return categorySales;
-    return categorySales.filter((sale) =>
-      [sale.invoiceNo, sale.customerName, sale.customerPlace, sale.customerPhone]
+    if (!query) return filteredSales;
+    return filteredSales.filter((sale) =>
+      [sale.invoiceNo, sale.jobNo, sale.customerName, sale.customerPlace, sale.customerPhone]
         .some((value) => String(value || '').toLowerCase().includes(query))
     );
-  }, [categorySales, ledgerSearch]);
-
-  const categoryAnalysis = useMemo(() => {
-    const summary = new Map();
-    categorySales.forEach((sale) => {
-      const saleItems = Array.isArray(sale.items) ? sale.items : [];
-      const matchingItems =
-        selectedCategory === 'All categories'
-          ? saleItems
-          : saleItems.filter(
-              (item) => (item.category || 'Uncategorized') === selectedCategory
-            );
-
-      matchingItems.forEach((item) => {
-        const category = item.category || 'Uncategorized';
-        const quantity = Number(item.qty || 1);
-        const revenue = Number(item.price || 0) * quantity;
-        const current = summary.get(category) || {
-          category,
-          revenue: 0,
-          units: 0,
-          invoices: new Set(),
-        };
-        current.revenue += revenue;
-        current.units += quantity;
-        current.invoices.add(sale.invoiceNo);
-        summary.set(category, current);
-      });
-    });
-
-    const rows = [...summary.values()]
-      .map((row) => {
-        const invCount =
-          Number(row.invoices?.size ?? row.invoiceCount ?? row.invoices ?? row.count ?? 1) || 1;
-        const revenueValue = Number(row.revenue || 0);
-        const revenue = Number.isFinite(revenueValue) ? revenueValue : 0;
-        return {
-          ...row,
-          revenue,
-          invoices: invCount,
-          averageOrderValue: revenue / invCount,
-        };
-      })
-      .sort((a, b) => b.revenue - a.revenue);
-    const totalRevenue = rows.reduce((sum, row) => sum + row.revenue, 0);
-    return rows.map((row) => ({
-      ...row,
-      revenueShare: totalRevenue > 0 ? (row.revenue / totalRevenue) * 100 : 0,
-    }));
-  }, [categorySales, selectedCategory]);
+  }, [filteredSales, ledgerSearch]);
 
   const analytics = useMemo(() => {
     let grossRevenue = 0;
     let totalGst = 0;
     let cgst = 0;
     let sgst = 0;
+    let igst = 0;
     let taxableRevenue = 0;
     let collectedAmount = 0;
     let outstandingAmount = 0;
     let paidInvoices = 0;
     let pendingInvoices = 0;
+    let taxInvoiceCount = 0;
+    let estimateCount = 0;
 
     filteredSales.forEach((sale) => {
       const grandTotal = Number(sale.grandTotal ?? sale.total ?? 0);
+      const isTaxInvoice = (sale.documentType || 'Estimate') === 'Sale';
       const saleCgst = Number(sale.cgst ?? 0);
       const saleSgst = Number(sale.sgst ?? 0);
-      const gst = saleCgst + saleSgst;
+      const saleIgst = Number(sale.igst ?? 0);
+      const gst = saleCgst + saleSgst + saleIgst;
       const subtotal = Number(sale.subtotal ?? Math.max(0, grandTotal - gst));
 
       grossRevenue += grandTotal;
-      totalGst += gst;
-      cgst += saleCgst;
-      sgst += saleSgst;
-      taxableRevenue += subtotal;
+      if (isTaxInvoice) {
+        taxInvoiceCount += 1;
+        totalGst += gst;
+        cgst += saleCgst;
+        sgst += saleSgst;
+        igst += saleIgst;
+        taxableRevenue += subtotal;
+      } else {
+        estimateCount += 1;
+      }
       collectedAmount += Number(sale.paidAmount ?? grandTotal);
       outstandingAmount += Number(sale.balanceAmount ?? Math.max(0, grandTotal - Number(sale.paidAmount ?? grandTotal)));
       if (Number(sale.balanceAmount ?? 0) > 0) pendingInvoices += 1;
@@ -255,6 +172,9 @@ export default function TodaySales({ sales = [] }) {
       taxableRevenue,
       cgst,
       sgst,
+      igst,
+      taxInvoiceCount,
+      estimateCount,
       collectedAmount,
       outstandingAmount,
       paidInvoices,
@@ -264,24 +184,25 @@ export default function TodaySales({ sales = [] }) {
   }, [filteredSales]);
 
   const exportLedgerToCSV = () => {
-    if (categorySales.length === 0) return;
+    if (filteredSales.length === 0) return;
 
     const headers = [
-      'Invoice No,Date,Client Name,Customer Phone,Items Count,Taxable Subtotal,CGST,SGST,Total GST,Grand Total,Paid Amount,Outstanding Balance,Payment Status\n',
+      'Invoice No,Job No,Document Type,Date,Client Name,Customer GSTIN,Place of Supply,Customer Phone,Items Count,Taxable Subtotal,CGST,SGST,IGST,Total GST,Grand Total,Paid Amount,Outstanding Balance,Payment Status\n',
     ];
 
-    const rows = categorySales.map((sale) => {
+    const rows = filteredSales.map((sale) => {
       const grandTotal = Number(sale.grandTotal ?? sale.total ?? 0);
       const cgst = Number(sale.cgst ?? 0);
       const sgst = Number(sale.sgst ?? 0);
-      const totalGst = cgst + sgst;
+      const igst = Number(sale.igst ?? 0);
+      const totalGst = cgst + sgst + igst;
       const subtotal = Number(sale.subtotal ?? Math.max(0, grandTotal - totalGst));
       const paidAmount = Number(sale.paidAmount ?? grandTotal);
       const outstandingBalance = Number(
         sale.balanceAmount ?? Math.max(0, grandTotal - paidAmount)
       );
       const itemCount = Array.isArray(sale.items)
-        ? sale.items.reduce((sum, i) => sum + Number(i.qty || 1), 0)
+        ? sale.items.filter((i) => !i.displayOnly).reduce((sum, i) => sum + Number(i.qty || 1), 0)
         : 1;
 
       const csvValue = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
@@ -289,13 +210,18 @@ export default function TodaySales({ sales = [] }) {
 
       return [
         csvValue(sale.invoiceNo),
+        csvValue(sale.jobNo || ''),
+        csvValue(sale.documentType || 'Estimate'),
         csvValue(cleanDate),
         csvValue(sale.customerName || 'Walk-in Client'),
+        csvValue(sale.customerGstin || ''),
+        csvValue(sale.placeOfSupply || ''),
         csvValue(sale.customerPhone || 'N/A'),
         itemCount,
         subtotal.toFixed(2),
         cgst.toFixed(2),
         sgst.toFixed(2),
+        igst.toFixed(2),
         totalGst.toFixed(2),
         grandTotal.toFixed(2),
         paidAmount.toFixed(2),
@@ -413,6 +339,25 @@ export default function TodaySales({ sales = [] }) {
                 Custom Range
               </button>
             </div>
+            <select
+              value={documentFilter}
+              onChange={(e) => setDocumentFilter(e.target.value)}
+              aria-label="Filter by document type"
+              className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-gray-800 outline-none focus:border-indigo-500"
+            >
+              <option value="all">All Bills (Invoices + Estimates)</option>
+              <option value="Sale">Tax Invoices Only (GST)</option>
+              <option value="Estimate">Estimates Only</option>
+            </select>
+            {openPage && (
+              <button
+                type="button"
+                onClick={() => openPage('GstReports', 'GST Filing Reports')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                <FileSpreadsheet size={14} /> GSTR-1 / 3B Reports
+              </button>
+            )}
           </div>
           {periodView === 'custom' && (
             <div className="flex flex-wrap items-end gap-3">
@@ -460,12 +405,14 @@ export default function TodaySales({ sales = [] }) {
           </p>
         </div>
         <div>
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Tax control</p>
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Tax control (Invoices only)</p>
           <p className="mt-1 font-semibold text-gray-900">
-            CGST {formatCurrency(analytics.cgst)} ·
-            SGST {formatCurrency(analytics.sgst)}
+            CGST {formatCurrency(analytics.cgst)} · SGST {formatCurrency(analytics.sgst)}
+            {analytics.igst > 0 ? ` · IGST ${formatCurrency(analytics.igst)}` : ''}
           </p>
-          {/* <p className="mt-1 font-semibold text-gray-900">SGST {formatCurrency(analytics.sgst)}</p> */}
+          <p className="mt-1 text-xs text-gray-500">
+            {analytics.taxInvoiceCount} tax invoices · {analytics.estimateCount} estimates
+          </p>
         </div>
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Audit status</p>
@@ -490,9 +437,9 @@ export default function TodaySales({ sales = [] }) {
           tone="blue"
         />
         <MetricCard
-          label="Total GST Collected"
+          label="Total GST (Tax Invoices)"
           value={formatCurrency(analytics.totalGst)}
-          detail={`CGST ${formatCurrency(analytics.cgst)} · SGST ${formatCurrency(analytics.sgst)}`}
+          detail={`CGST ${formatCurrency(analytics.cgst)} · SGST ${formatCurrency(analytics.sgst)}${analytics.igst > 0 ? ` · IGST ${formatCurrency(analytics.igst)}` : ''}`}
           icon={Receipt}
           tone="purple"
         />
@@ -511,98 +458,15 @@ export default function TodaySales({ sales = [] }) {
           tone="amber"
         />
         <MetricCard
-          label="Taxable Revenue"
+          label="Taxable Revenue (Invoices)"
           value={formatCurrency(analytics.taxableRevenue)}
-          detail="Before CGST and SGST"
+          detail="Excludes non-tax estimates"
           icon={FileSpreadsheet}
           tone="indigo"
         />
       </div>
 
-      {/* ROW 2: Category Performance Analysis */}
-      {/* <section className="rounded-2xl border border-gray-100 bg-white p-6 shadow-[0_2px_12px_rgba(0,0,0,0.04)] print:hidden">
-        <div className="flex flex-col justify-between gap-4 border-b border-gray-100 pb-5 lg:flex-row lg:items-center">
-          <div>
-            <h3 className="flex items-center gap-2 font-semibold text-gray-900">
-              <BarChart3 size={17} className="text-indigo-600" /> Category Performance Analysis
-            </h3>
-            <p className="mt-1 text-xs text-gray-500">
-              Compare revenue contribution, volume, and order economics for {periodLabel}.
-            </p>
-          </div>
-          <label className="flex items-center gap-2 text-xs font-semibold text-gray-600">
-            <Filter size={14} className="text-indigo-600" />
-            Category
-            <select
-              value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
-              className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-semibold text-gray-800 outline-none focus:border-indigo-500"
-            >
-              {categoryOptions.map((category) => (
-                <option key={category} value={category}>
-                  {category}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-
-        {categoryAnalysis.length === 0 ? (
-          <div className="py-12 text-center text-xs text-gray-400">
-            No categorized item sales are available for this selection.
-          </div>
-        ) : (
-          <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_280px]">
-            <div className="space-y-4">
-              {categoryAnalysis.map((row, index) => (
-                <div key={row.category}>
-                  <div className="mb-1.5 flex items-center justify-between gap-4 text-xs">
-                    <span className="font-semibold text-gray-800">
-                      <span className="mr-2 text-gray-400">#{index + 1}</span>
-                      {row.category}
-                    </span>
-                    <span className="font-bold text-gray-900">
-                      {formatCurrency(row.revenue)} · {row.revenueShare.toFixed(1)}%
-                    </span>
-                  </div>
-                  <div className="h-3 overflow-hidden rounded-full bg-gray-100">
-                    <div
-                      className="h-full rounded-full bg-indigo-500 transition-all duration-300"
-                      style={{ width: `${Math.max(row.revenueShare, row.revenue ? 2 : 0)}%` }}
-                    />
-                  </div>
-                  <div className="mt-1 flex justify-between text-[11px] text-gray-400">
-                    <span>{row.units} units · {row.invoices} invoices</span>
-                    <span>Avg. order {formatCurrency(row.averageOrderValue)}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div className="rounded-xl border border-gray-100 bg-gray-50/70 p-4">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
-                Selected view
-              </p>
-              <p className="mt-2 text-lg font-bold text-gray-900">{selectedCategory}</p>
-              <div className="mt-4 space-y-3 text-xs">
-                <div className="flex justify-between">
-                  <span className="text-gray-500">Category revenue</span>
-                  <strong>{formatCurrency(categoryAnalysis.reduce((sum, row) => sum + row.revenue, 0))}</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-500">Units sold</span>
-                  <strong>{categoryAnalysis.reduce((sum, row) => sum + row.units, 0)}</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-500">Invoices represented</span>
-                  <strong>{categorySales.length}</strong>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-      </section> */}
-
-      {/* ROW 3: Sales Ledger Table with CSV Export */}
+      {/* ROW 2: Sales Ledger Table with CSV Export */}
       <section className="overflow-hidden rounded-2xl border border-gray-100 bg-white shadow-[0_2px_12px_rgba(0,0,0,0.04)] print:hidden">
         <div className="flex flex-col justify-between gap-4 border-b border-gray-50 p-6 sm:flex-row sm:items-center">
           <div>
@@ -619,16 +483,16 @@ export default function TodaySales({ sales = [] }) {
                 type="search"
                 value={ledgerSearch}
                 onChange={(e) => setLedgerSearch(e.target.value)}
-                placeholder="Search invoice, client, phone..."
-                aria-label="Search invoice, client, phone"
+                placeholder="Search invoice, job no, client, phone..."
+                aria-label="Search invoice, job no, client, phone"
                 className="w-full bg-transparent text-sm text-gray-800 outline-none"
               />
             </label>
             <button
               onClick={exportLedgerToCSV}
-              disabled={categorySales.length === 0}
+              disabled={filteredSales.length === 0}
               className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-2 text-xs font-semibold transition-colors ${
-                categorySales.length === 0
+                filteredSales.length === 0
                   ? 'border-gray-100 bg-gray-50 text-gray-300 cursor-not-allowed'
                   : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50 cursor-pointer'
               }`}
@@ -659,21 +523,39 @@ export default function TodaySales({ sales = [] }) {
                     <p>
                       {ledgerSearch.trim()
                         ? 'No invoices match your search.'
-                        : `No sales recorded for ${periodLabel} and the selected category.`}
+                        : `No sales recorded for ${periodLabel}.`}
                     </p>
                   </td>
                 </tr>
               ) : (
                 ledgerSales.map((sale) => {
                   const grandTotal = Number(sale.grandTotal ?? sale.total ?? 0);
-                  const gst = Number(sale.cgst ?? 0) + Number(sale.sgst ?? 0);
-                  const taxableAmount = grandTotal - gst;
+                  const gst =
+                    Number(sale.cgst ?? 0) + Number(sale.sgst ?? 0) + Number(sale.igst ?? 0);
+                  const taxableAmount = Number(sale.subtotal ?? grandTotal - gst);
                   const balance = Number(sale.balanceAmount ?? 0);
+                  const isTaxInvoice = (sale.documentType || 'Estimate') === 'Sale';
 
                   return (
                     <tr key={sale.invoiceNo} className="hover:bg-gray-50/70">
                       <td className="p-4">
-                        <p className="font-semibold text-gray-900">{sale.invoiceNo}</p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-semibold text-gray-900">{sale.invoiceNo}</p>
+                          {sale.jobNo ? (
+                            <span className="rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                              Job #{sale.jobNo}
+                            </span>
+                          ) : null}
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                              isTaxInvoice
+                                ? 'bg-indigo-50 text-indigo-700'
+                                : 'bg-gray-100 text-gray-600'
+                            }`}
+                          >
+                            {isTaxInvoice ? 'Tax Invoice' : 'Estimate'}
+                          </span>
+                        </div>
                         <p className="text-xs text-gray-500 mt-0.5">{sale.date}</p>
                       </td>
                       <td className="p-4">
@@ -740,6 +622,7 @@ export default function TodaySales({ sales = [] }) {
               <div>
                 <h3 className="text-sm font-bold text-gray-900">
                   Invoice {selectedSale.invoiceNo}
+                  {selectedSale.jobNo ? ` · Job #${selectedSale.jobNo}` : ''}
                 </h3>
                 <p className="text-xs text-gray-400">{selectedSale.date}</p>
               </div>
@@ -789,18 +672,29 @@ export default function TodaySales({ sales = [] }) {
               )}
 
               <div className="bg-[#f8f9fb] rounded-xl p-4 space-y-2 text-xs border border-gray-100">
-                <div className="flex justify-between text-gray-500">
-                  <span>CGST Collected</span>
-                  <span className="font-semibold text-gray-800">
-                    ₹{Number(selectedSale.cgst || 0).toFixed(2)}
-                  </span>
-                </div>
-                <div className="flex justify-between text-gray-500">
-                  <span>SGST Collected</span>
-                  <span className="font-semibold text-gray-800">
-                    ₹{Number(selectedSale.sgst || 0).toFixed(2)}
-                  </span>
-                </div>
+                {Number(selectedSale.igst || 0) > 0 ? (
+                  <div className="flex justify-between text-gray-500">
+                    <span>IGST Collected</span>
+                    <span className="font-semibold text-gray-800">
+                      ₹{Number(selectedSale.igst || 0).toFixed(2)}
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex justify-between text-gray-500">
+                      <span>CGST Collected</span>
+                      <span className="font-semibold text-gray-800">
+                        ₹{Number(selectedSale.cgst || 0).toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-gray-500">
+                      <span>SGST Collected</span>
+                      <span className="font-semibold text-gray-800">
+                        ₹{Number(selectedSale.sgst || 0).toFixed(2)}
+                      </span>
+                    </div>
+                  </>
+                )}
                 <div className="border-t border-gray-200 pt-2 flex justify-between text-sm font-bold text-gray-900">
                   <span>Grand Total</span>
                   <span className="text-indigo-600">

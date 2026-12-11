@@ -18,6 +18,8 @@ release/
 .env.*
 !.env.example
 *.db
+*.db-shm
+*.db-wal
 !prisma/dev-seed.db
 *.db-journal
 *.sqlite

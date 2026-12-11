@@ -13,22 +13,23 @@ import {
 
 const tracksStock = (item) => item.stockTracked !== false && item.stockTracked !== 0;
 
+const QUICK_ACTIONS = [
+  { id: 'Dashboard', title: 'Overview', subtitle: 'Dashboard' },
+  { id: 'TodaySales', title: 'Revenue & Audit Workspace', subtitle: 'Dashboard' },
+  { id: 'GstReports', title: 'GST Filing Reports (GSTR-1 & GSTR-3B)', subtitle: 'Tax & Compliance' },
+  { id: 'PendingActions', title: 'Pending Actions', subtitle: 'Dashboard' },
+  { id: 'Inventory', title: 'Manage Raw Materials & Stock', subtitle: 'Inventory & Stock' },
+  { id: 'GSTInvoices', title: 'Create WhatsApp GST Invoice', subtitle: 'GST Billing' },
+];
+
 export default function SearchModal({ isOpen, onClose, openPage, items = [], sales = [] }) {
   const [query, setQuery] = useState('');
-
-  const quickActions = [
-    { id: 'Dashboard', title: 'Overview', subtitle: 'Dashboard' },
-    { id: 'TodaySales', title: 'Revenue & Audit Workspace', subtitle: 'Dashboard' },
-    { id: 'PendingActions', title: 'Pending Actions', subtitle: 'Dashboard' },
-    { id: 'Inventory', title: 'Manage Raw Materials & Stock', subtitle: 'Inventory & Stock' },
-    { id: 'GSTInvoices', title: 'Create WhatsApp GST Invoice', subtitle: 'GST Billing' },
-  ];
 
   // Filter pages, inventory items, and sales based on search query
   const filteredPages = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return quickActions;
-    return quickActions.filter((p) =>
+    if (!q) return QUICK_ACTIONS;
+    return QUICK_ACTIONS.filter((p) =>
       `${p.title} ${p.subtitle}`.toLowerCase().includes(q)
     );
   }, [query]);
@@ -46,9 +47,9 @@ export default function SearchModal({ isOpen, onClose, openPage, items = [], sal
     if (!q) return [];
     return sales
       .filter((s) =>
-        `${s.invoiceNo} ${s.customerName} ${s.customerPhone}`.toLowerCase().includes(q)
+        `${s.invoiceNo} ${s.jobNo || ''} ${s.customerName} ${s.customerPhone}`.toLowerCase().includes(q)
       )
-      .slice(0, 3);
+      .slice(0, 5);
   }, [query, sales]);
 
   if (!isOpen) return null;
@@ -87,7 +88,7 @@ export default function SearchModal({ isOpen, onClose, openPage, items = [], sal
                   autoFocus
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Type to search pages, raw materials (gum, sheets, ink), invoices..."
+                  placeholder="Type to search pages, raw materials, invoice no, or job no..."
                   className="w-full text-sm text-gray-800 outline-none bg-transparent"
                 />
                 <span className="text-xs font-medium text-gray-400 border border-gray-200 rounded-md px-2.5 py-1 shrink-0">
@@ -192,8 +193,17 @@ export default function SearchModal({ isOpen, onClose, openPage, items = [], sal
                           <Receipt size={16} />
                         </div>
                         <div>
-                          <p className="text-xs font-semibold text-gray-900">{sale.invoiceNo}</p>
-                          <p className="text-[11px] text-gray-400">{sale.customerName}</p>
+                          <p className="text-xs font-semibold text-gray-900">
+                            {sale.invoiceNo}
+                            {sale.jobNo ? (
+                              <span className="ml-2 rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                                Job #{sale.jobNo}
+                              </span>
+                            ) : null}
+                          </p>
+                          <p className="text-[11px] text-gray-400">
+                            {sale.customerName} · {sale.documentType === 'Sale' ? 'Tax Invoice' : 'Estimate'}
+                          </p>
                         </div>
                       </div>
                       <span className="text-xs font-bold text-indigo-600">

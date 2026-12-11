@@ -15,6 +15,7 @@ import {
   FilePlus2,
   History,
   Users,
+  FileSpreadsheet,
 } from 'lucide-react';
 
 export default function Sidebar({
@@ -75,7 +76,7 @@ export default function Sidebar({
             className={`w-full flex items-center ${
               isExpanded ? 'justify-between px-3 py-2.5' : 'justify-center h-11 w-11 mx-auto'
             } rounded-xl text-[15px] font-semibold transition-colors ${
-              ['Dashboard', 'TodaySales', 'PendingActions', 'CustomerBalances'].includes(activeTab)
+              ['Dashboard', 'TodaySales', 'GstReports', 'PendingActions', 'CustomerBalances'].includes(activeTab)
                 ? 'bg-[#e0e7ff] text-indigo-600'
                 : 'text-gray-800 hover:bg-gray-50'
             }`}
@@ -119,6 +120,18 @@ export default function Sidebar({
               >
                 <Calendar size={17} />
                 <span>Revenue & Audit</span>
+              </button>
+
+              <button
+                onClick={() => openPage('GstReports', 'GST Filing Reports')}
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                  activeTab === 'GstReports'
+                    ? 'bg-[#eef2ff] text-indigo-600'
+                    : 'text-gray-600 hover:bg-gray-50'
+                }`}
+              >
+                <FileSpreadsheet size={17} />
+                <span>GST Filing Reports</span>
               </button>
 
               <button

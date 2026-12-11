@@ -4,6 +4,18 @@ import QRCode from 'qrcode';
 import { API_BASE_URL } from '../api';
 import { rankItems } from '../utils/itemSearch';
 import {
+  COMMON_GST_RATES,
+  INDIAN_GST_STATES,
+  calculateBillTaxSummary,
+  extractStateFromGstin,
+  formatStateLabel,
+  formatTaxSlabLines,
+  isValidGstin,
+  normalizeGstin,
+  normalizeGstRate,
+  resolveSupplyType,
+} from '../utils/gst';
+import {
   Search,
   Plus,
   Minus,
@@ -27,6 +39,8 @@ import {
   UserPlus,
   AlertTriangle,
   Save,
+  Hash,
+  Edit3,
 } from 'lucide-react';
 
 const BILLING_DRAFT_STORAGE_KEY = 'photobooks_billing_draft';
@@ -149,12 +163,24 @@ export default function BillingPOS({
   initialSubTab = 'pos',
 }) {
   const storeName = businessInfo.businessName || 'PHOTO BOOKS';
-  const storeGstin =  '33ABEFP8960D1Z7';
+  const storeGstin = normalizeGstin(businessInfo.gstin) || '33ABEFP8960D1Z7';
+  const storeStateCode = String(
+    businessInfo.stateCode || extractStateFromGstin(storeGstin)?.code || '33'
+  ).padStart(2, '0');
+  const storeStateName =
+    businessInfo.stateName || extractStateFromGstin(storeGstin)?.name || 'Tamil Nadu';
+  const defaultGstRate = normalizeGstRate(businessInfo.defaultGstRate, 18);
   const storeAddress =
     businessInfo.address ||
     '10/1.11/1 Parasakthi building upstairs Madrai road, Tirunelveli junction Tirunelveli';
   const storePhone = businessInfo.phone || '8754540404';
   const storeUpiId = String(businessInfo.upiId || '').trim() || 'eazypay.ntb1100092027@icici';
+  const storeBankName = businessInfo.bankName || 'ICICI BANK LIMITED, TIRUNELVELI JUNCTION';
+  const storeBankAccountNo = businessInfo.bankAccountNo || '613505500805';
+  const storeBankIfsc = businessInfo.bankIfsc || 'ICIC0006135';
+  const storeInvoiceTerms =
+    businessInfo.invoiceTerms ||
+    '1. Prices include applicable GST unless stated otherwise.\n2. Verify product details, quantity, spelling, photographs, and layout before approval/printing.\n3. Confirmed orders are non-refundable once production begins; any balance is payable before delivery.';
   const [savedBillDraft] = useState(loadBillingDraft);
 
   const [subTab, setSubTab] = useState(initialSubTab);
@@ -168,9 +194,16 @@ export default function BillingPOS({
   );
 
   // Customer Selection & Autocomplete States
+  const [editingSale, setEditingSale] = useState(savedBillDraft.editingSale || null);
+  const [jobNo, setJobNo] = useState(savedBillDraft.jobNo || '');
   const [customerName, setCustomerName] = useState(savedBillDraft.customerName || '');
   const [customerPlace, setCustomerPlace] = useState(savedBillDraft.customerPlace || '');
   const [customerPhone, setCustomerPhone] = useState(savedBillDraft.customerPhone || '');
+  const [customerGstin, setCustomerGstin] = useState(savedBillDraft.customerGstin || '');
+  const [customerStateCode, setCustomerStateCode] = useState(
+    savedBillDraft.customerStateCode || storeStateCode
+  );
+  const [supplyTypeMode, setSupplyTypeMode] = useState(savedBillDraft.supplyTypeMode || 'AUTO');
   const [selectedCustomerId, setSelectedCustomerId] = useState(
     savedBillDraft.selectedCustomerId || null
   );
@@ -183,6 +216,8 @@ export default function BillingPOS({
     name: '',
     place: '',
     phone: '',
+    gstin: '',
+    stateCode: storeStateCode,
   });
   const [isSavingCustomer, setIsSavingCustomer] = useState(false);
   const [customerError, setCustomerError] = useState('');
@@ -193,9 +228,10 @@ export default function BillingPOS({
   const [newItemForm, setNewItemForm] = useState({
     name: '',
     sku: '',
+    hsnCode: '',
     category: 'Photo Books',
     price: '',
-    gstRate: '18',
+    gstRate: String(defaultGstRate),
     stock: '100',
     minStock: '10',
   });
@@ -214,9 +250,14 @@ export default function BillingPOS({
         JSON.stringify({
           isNewBillStarted,
           cart,
+          editingSale,
+          jobNo,
           customerName,
           customerPlace,
           customerPhone,
+          customerGstin,
+          customerStateCode,
+          supplyTypeMode,
           selectedCustomerId,
         })
       );
@@ -226,9 +267,14 @@ export default function BillingPOS({
   }, [
     isNewBillStarted,
     cart,
+    editingSale,
+    jobNo,
     customerName,
     customerPlace,
     customerPhone,
+    customerGstin,
+    customerStateCode,
+    supplyTypeMode,
     selectedCustomerId,
   ]);
 
@@ -365,6 +411,10 @@ export default function BillingPOS({
       ? ''
       : cust.phone.replace(/^91(\d{10})$/, '$1');
     setCustomerPhone(cleanPhone);
+    const nextGstin = normalizeGstin(cust.gstin);
+    const derivedState = extractStateFromGstin(nextGstin)?.code || cust.stateCode || storeStateCode;
+    setCustomerGstin(nextGstin);
+    setCustomerStateCode(String(derivedState).padStart(2, '0'));
     setShowCustomerDropdown(false);
   };
 
@@ -373,6 +423,8 @@ export default function BillingPOS({
       name: prefillName || customerName.trim(),
       place: customerPlace.trim(),
       phone: customerPhone.trim(),
+      gstin: customerGstin.trim(),
+      stateCode: customerStateCode || storeStateCode,
     });
     setCustomerError('');
     setShowCustomerDropdown(false);
@@ -389,6 +441,11 @@ export default function BillingPOS({
       setCustomerError('Please enter Customer Name, Place, and WhatsApp Phone Number.');
       return;
     }
+    const cleanGstin = normalizeGstin(newCustomerForm.gstin);
+    if (!isValidGstin(cleanGstin)) {
+      setCustomerError('Enter a valid 15-character GSTIN or leave it blank.');
+      return;
+    }
 
     setIsSavingCustomer(true);
     setCustomerError('');
@@ -400,6 +457,8 @@ export default function BillingPOS({
           name: newCustomerForm.name.trim(),
           place: newCustomerForm.place.trim(),
           phone: newCustomerForm.phone.trim(),
+          gstin: cleanGstin,
+          stateCode: newCustomerForm.stateCode || storeStateCode,
         }),
       });
       const data = await res.json();
@@ -413,6 +472,10 @@ export default function BillingPOS({
       }
       setCustomerName(data.customer.name);
       setCustomerPlace(data.customer.place || '');
+      setCustomerGstin(data.customer.gstin || '');
+      setCustomerStateCode(
+        String(data.customer.stateCode || extractStateFromGstin(data.customer.gstin)?.code || storeStateCode).padStart(2, '0')
+      );
       setSelectedCustomerId(data.customer.id);
       const displayPhone = data.customer.phone.replace(/^91(\d{10})$/, '$1');
       setCustomerPhone(displayPhone);
@@ -426,16 +489,25 @@ export default function BillingPOS({
 
   const handleSaveSelectedCustomerPlace = async () => {
     if (!selectedCustomerId || savingCustomerPlace) return;
+    const cleanGstin = normalizeGstin(customerGstin);
+    if (!isValidGstin(cleanGstin)) {
+      onNotify?.('Invalid GSTIN', 'Enter a valid 15-character GSTIN or leave it blank.', 'warning');
+      return;
+    }
     setSavingCustomerPlace(true);
     try {
       const response = await fetch(`${API_BASE_URL}/api/customers/${selectedCustomerId}/place`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ place: customerPlace }),
+        body: JSON.stringify({
+          place: customerPlace,
+          gstin: cleanGstin,
+          stateCode: customerStateCode,
+        }),
       });
       const data = await response.json();
       if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Failed to update customer place.');
+        throw new Error(data.error || 'Failed to update customer details.');
       }
       if (setCustomers && data.customer) {
         setCustomers((current) =>
@@ -444,7 +516,7 @@ export default function BillingPOS({
           )
         );
       }
-      onNotify?.('Customer updated', 'Customer place saved successfully.', 'info');
+      onNotify?.('Customer updated', 'Customer details saved successfully.', 'info');
     } catch (error) {
       onNotify?.('Customer update failed', error.message, 'warning');
     } finally {
@@ -465,9 +537,10 @@ export default function BillingPOS({
         body: JSON.stringify({
           name: newItemForm.name.trim(),
           sku: newItemForm.sku.trim() || `PB-${Date.now().toString().slice(-4)}`,
+          hsnCode: newItemForm.hsnCode.trim().toUpperCase(),
           category: newItemForm.category.trim() || 'General',
           price: Number(newItemForm.price) || 0,
-          gstRate: Number(newItemForm.gstRate) || 0,
+          gstRate: normalizeGstRate(newItemForm.gstRate, defaultGstRate),
           stock: Number(newItemForm.stock) || 0,
           minStock: Number(newItemForm.minStock) || 5,
         }),
@@ -480,9 +553,10 @@ export default function BillingPOS({
         setNewItemForm({
           name: '',
           sku: '',
+          hsnCode: '',
           category: 'Photo Books',
           price: '',
-          gstRate: '18',
+          gstRate: String(defaultGstRate),
           stock: '100',
           minStock: '10',
         });
@@ -501,18 +575,134 @@ export default function BillingPOS({
     const q = historySearch.trim().toLowerCase();
     if (!q) return sales;
     return sales.filter((s) =>
-      `${s.invoiceNo} ${s.customerName} ${s.customerPlace || ''} ${s.customerPhone}`
+      `${s.invoiceNo} ${s.jobNo || ''} ${s.customerName} ${s.customerPlace || ''} ${s.customerPhone}`
         .toLowerCase()
         .includes(q)
     );
   }, [sales, historySearch]);
 
+  const matchingJobBills = useMemo(() => {
+    const cleanJob = jobNo.trim().toLowerCase();
+    if (!cleanJob) return [];
+    return sales.filter(
+      (s) =>
+        String(s.jobNo || '').trim().toLowerCase() === cleanJob &&
+        (!editingSale || (s.id !== editingSale.id && s.invoiceNo !== editingSale.invoiceNo))
+    );
+  }, [sales, jobNo, editingSale]);
+
+  const getEffectiveMaxStock = (productOrId) => {
+    const itemId = typeof productOrId === 'string' ? productOrId : productOrId?.id;
+    const catalogItem = items.find((i) => i.id === itemId);
+    const baseStock = Number(catalogItem?.stock ?? productOrId?.stock ?? 0);
+    const originalQty = Number(editingSale?.originalQtyById?.[itemId] || 0);
+    return baseStock + originalQty;
+  };
+
+  const startEditingSale = (saleOrPreview) => {
+    const matchedSale =
+      sales.find(
+        (s) =>
+          (saleOrPreview.id && s.id === saleOrPreview.id) ||
+          s.invoiceNo === saleOrPreview.invoiceNo
+      ) || saleOrPreview;
+
+    if (!matchedSale?.id) {
+      onNotify?.('Cannot edit bill', 'Reload the page and try editing this bill again.', 'warning');
+      return;
+    }
+
+    const rawItems = Array.isArray(matchedSale.items) ? matchedSale.items : [];
+    const activeItems = rawItems.filter((item) => !item.displayOnly);
+    const originalQtyById = {};
+    const hydratedCart = activeItems.map((billItem) => {
+      const catalogMatch = items.find((i) => i.id === billItem.id);
+      const qty = Math.max(1, Number(billItem.qty) || 1);
+      if (billItem.id) {
+        originalQtyById[billItem.id] = (originalQtyById[billItem.id] || 0) + qty;
+      }
+      return {
+        ...(catalogMatch || {}),
+        ...billItem,
+        id: billItem.id || `custom-${billItem.name}`,
+        price: Number(billItem.price) || 0,
+        gstRate: normalizeGstRate(billItem.gstRate, defaultGstRate),
+        hsnCode: billItem.hsnCode || catalogMatch?.hsnCode || '',
+        qty,
+      };
+    });
+
+    const cleanPhone = String(matchedSale.customerPhone || '').replace(/\D/g, '');
+    const displayPhone =
+      matchedSale.customerPhone === 'N/A'
+        ? ''
+        : cleanPhone.replace(/^91(\d{10})$/, '$1');
+    const matchedCustomer = customers.find((c) => {
+      if (cleanPhone && c.phone === cleanPhone) return true;
+      return (
+        String(c.name || '').trim().toLowerCase() ===
+        String(matchedSale.customerName || '').trim().toLowerCase()
+      );
+    });
+
+    const nextGstin = normalizeGstin(matchedSale.customerGstin || matchedCustomer?.gstin || '');
+    const derivedStateCode =
+      extractStateFromGstin(nextGstin)?.code ||
+      String(matchedSale.placeOfSupply || '').slice(0, 2) ||
+      matchedCustomer?.stateCode ||
+      storeStateCode;
+
+    setEditingSale({
+      id: matchedSale.id,
+      invoiceNo: matchedSale.invoiceNo,
+      documentType: matchedSale.documentType || 'Estimate',
+      date: matchedSale.date,
+      originalQtyById,
+    });
+    setCart(hydratedCart);
+    setJobNo(matchedSale.jobNo || '');
+    setCustomerName(matchedSale.customerName || '');
+    setCustomerPlace(matchedSale.customerPlace || matchedCustomer?.place || '');
+    setCustomerPhone(displayPhone);
+    setCustomerGstin(nextGstin);
+    setCustomerStateCode(
+      /^\d{2}$/.test(derivedStateCode) ? derivedStateCode : storeStateCode
+    );
+    setSupplyTypeMode(
+      matchedSale.supplyType === 'INTER_STATE'
+        ? 'INTER_STATE'
+        : matchedSale.supplyType === 'INTRA_STATE'
+          ? 'INTRA_STATE'
+          : 'AUTO'
+    );
+    setSelectedCustomerId(matchedCustomer?.id || null);
+    setPreviewBill(null);
+    setIsBillConfirmed(false);
+    setWhatsAppStatus('');
+    setSubTab('pos');
+    setIsNewBillStarted(true);
+  };
+
+  const cancelEditingSale = () => {
+    setEditingSale(null);
+    setCart([]);
+    setJobNo('');
+    setCustomerName('');
+    setCustomerPlace('');
+    setCustomerPhone('');
+    setCustomerGstin('');
+    setCustomerStateCode(storeStateCode);
+    setSupplyTypeMode('AUTO');
+    setSelectedCustomerId(null);
+  };
+
   const addToCart = (product) => {
     setCart((current) => {
       const existing = current.find((c) => c.id === product.id);
       const hasLinkedItems = product.linkedMaterials?.length > 0;
+      const effectiveStock = getEffectiveMaxStock(product);
       if (existing) {
-        if (!hasLinkedItems && product.stock > 0 && existing.qty + 1 > product.stock) return current;
+        if (!hasLinkedItems && effectiveStock > 0 && existing.qty + 1 > effectiveStock) return current;
         return current.map((c) =>
           c.id === product.id ? { ...c, qty: c.qty + 1 } : c
         );
@@ -529,9 +719,10 @@ export default function BillingPOS({
   };
 
   const updateQty = (id, delta) => {
-    const product = items.find((i) => i.id === id);
+    const product = items.find((i) => i.id === id) || cart.find((c) => c.id === id);
     if (!product) return;
     const hasLinkedItems = product.linkedMaterials?.length > 0;
+    const effectiveStock = getEffectiveMaxStock(product);
 
     setCart((current) =>
       current
@@ -539,8 +730,8 @@ export default function BillingPOS({
           if (c.id !== id) return c;
           const currentQty = Number(c.qty) || 0;
           const nextQty = currentQty + delta;
-          if (!hasLinkedItems && product.stock > 0 && nextQty > product.stock) {
-            return { ...c, qty: product.stock };
+          if (!hasLinkedItems && effectiveStock > 0 && nextQty > effectiveStock) {
+            return { ...c, qty: effectiveStock };
           }
           return { ...c, qty: nextQty };
         })
@@ -549,9 +740,10 @@ export default function BillingPOS({
   };
 
   const setDirectQty = (id, rawValue) => {
-    const product = items.find((i) => i.id === id);
+    const product = items.find((i) => i.id === id) || cart.find((c) => c.id === id);
     if (!product) return;
     const hasLinkedItems = product.linkedMaterials?.length > 0;
+    const effectiveStock = getEffectiveMaxStock(product);
 
     if (rawValue === '') {
       setCart((current) =>
@@ -563,8 +755,8 @@ export default function BillingPOS({
     const parsed = parseInt(rawValue, 10);
     if (isNaN(parsed)) return;
 
-    const clampedQty = !hasLinkedItems && product.stock > 0
-      ? Math.min(Math.max(1, parsed), product.stock)
+    const clampedQty = !hasLinkedItems && effectiveStock > 0
+      ? Math.min(Math.max(1, parsed), effectiveStock)
       : Math.max(1, parsed);
     setCart((current) =>
       current.map((c) => (c.id === id ? { ...c, qty: clampedQty } : c))
@@ -600,23 +792,39 @@ export default function BillingPOS({
     );
   };
 
+  const setItemGstRate = (id, rawValue) => {
+    const parsed = normalizeGstRate(rawValue, defaultGstRate);
+    setCart((current) =>
+      current.map((item) => (item.id === id ? { ...item, gstRate: parsed } : item))
+    );
+  };
+
+  const applyGstRateToCart = (rate) => {
+    const parsed = normalizeGstRate(rate, defaultGstRate);
+    setCart((current) => current.map((item) => ({ ...item, gstRate: parsed })));
+  };
+
   const removeFromCart = (id) => {
     setCart((current) => current.filter((c) => c.id !== id));
   };
 
+  const activeSupplyType = resolveSupplyType({
+    storeStateCode,
+    customerStateCode,
+    customerGstin,
+    explicitSupplyType: supplyTypeMode === 'AUTO' ? '' : supplyTypeMode,
+  });
+
   // Item prices already include GST; extract the tax portion without increasing the total.
-  const totalAmountOfItems = cart.reduce(
-    (sum, item) => sum + (Number(item.price) || 0) * (Number(item.qty) || 0),
-    0
-  );
-  const totalTaxableItems = cart.reduce((sum, item) => {
-    const lineTotal = (Number(item.price) || 0) * (Number(item.qty) || 0);
-    return sum + lineTotal / (1 + (Number(item.gstRate ?? 18) / 100));
-  }, 0);
-  const totalGst = totalAmountOfItems - totalTaxableItems;
-  const totalCgst = totalGst / 2;
-  const totalSgst = totalGst / 2;
-  const totalAmountPlusGst = totalAmountOfItems;
+  const cartTaxSummary = calculateBillTaxSummary(cart, {
+    defaultGstRate,
+    supplyType: activeSupplyType,
+  });
+  const totalTaxableItems = cartTaxSummary.subtotal;
+  const totalCgst = cartTaxSummary.cgst;
+  const totalSgst = cartTaxSummary.sgst;
+  const totalIgst = cartTaxSummary.igst;
+  const totalAmountPlusGst = cartTaxSummary.grandTotal;
 
   // Open Preview Modal
   const handleOpenPreview = async (e, documentType = 'Estimate') => {
@@ -628,67 +836,86 @@ export default function BillingPOS({
       return;
     }
 
-    if (!selectedCustomerId) {
+    if (!editingSale && !selectedCustomerId) {
       setValidationMessage('Please select or save the customer details before proceeding.');
       return;
     }
 
-    let invoiceNo;
-    try {
-      const invoiceResponse = await fetch(`${API_BASE_URL}/api/next-invoice-number`);
-      const invoiceData = await invoiceResponse.json();
-      if (!invoiceResponse.ok || !invoiceData.invoiceNo) {
-        throw new Error(invoiceData.error || 'Unable to create invoice number.');
-      }
-      invoiceNo = invoiceData.invoiceNo;
-    } catch (err) {
-      setWhatsAppStatus(`error:${err.message}`);
+    const cleanGstin = normalizeGstin(customerGstin);
+    if (!isValidGstin(cleanGstin)) {
+      setValidationMessage('Customer GSTIN format is invalid. Enter a valid 15-character GSTIN or leave it blank.');
       return;
+    }
+
+    let invoiceNo = editingSale?.invoiceNo;
+    if (!invoiceNo) {
+      try {
+        const invoiceResponse = await fetch(`${API_BASE_URL}/api/next-invoice-number`);
+        const invoiceData = await invoiceResponse.json();
+        if (!invoiceResponse.ok || !invoiceData.invoiceNo) {
+          throw new Error(invoiceData.error || 'Unable to create invoice number.');
+        }
+        invoiceNo = invoiceData.invoiceNo;
+      } catch (err) {
+        setWhatsAppStatus(`error:${err.message}`);
+        return;
+      }
     }
 
     const validCart = cart
       .map((item) => ({
         ...item,
         price: Number(item.price) || 0,
+        gstRate: normalizeGstRate(item.gstRate, defaultGstRate),
+        hsnCode: String(item.hsnCode || '').trim().toUpperCase(),
         qty: Math.max(1, Number(item.qty) || 1),
       }))
       .filter((item) => item.qty > 0);
 
-    const calcItemsTotal = validCart.reduce((s, i) => s + i.price * i.qty, 0);
-    const calcTaxable = validCart.reduce((sum, item) => {
-      const lineTotal = item.price * item.qty;
-      return sum + lineTotal / (1 + (Number(item.gstRate ?? 18) / 100));
-    }, 0);
-    const calcGst = calcItemsTotal - calcTaxable;
-    const calcCgst = calcGst / 2;
-    const calcSgst = calcGst / 2;
-    const calcGrandTotal = calcItemsTotal;
+    const resolvedCustStateCode = String(
+      extractStateFromGstin(cleanGstin)?.code || customerStateCode || storeStateCode
+    ).padStart(2, '0');
+    const resolvedPlaceOfSupply = formatStateLabel(resolvedCustStateCode, storeStateName);
+    const billSummary = calculateBillTaxSummary(validCart, {
+      defaultGstRate,
+      supplyType: activeSupplyType,
+    });
 
     const displayItems = expandPackageItems(validCart, items);
     const draftBill = {
+      id: editingSale?.id || null,
       invoiceNo,
+      jobNo: jobNo.trim(),
       documentType,
-      date: new Date().toLocaleDateString('en-IN'),
+      date: editingSale?.date || new Date().toLocaleDateString('en-IN'),
       customerName: customerName.trim() || 'Walk-in Customer',
       customerPlace: customerPlace.trim(),
       customerPhone: customerPhone.trim() || 'N/A',
+      customerGstin: cleanGstin,
+      customerStateCode: resolvedCustStateCode,
+      placeOfSupply: resolvedPlaceOfSupply,
+      supplyType: billSummary.supplyType,
       items: displayItems.map((item) => {
         const productAmt = item.price * item.qty;
-        const itemGstRate = Number(item.gstRate ?? 18);
-        const itemTaxable = productAmt / (1 + itemGstRate / 100);
+        const itemGstRate = normalizeGstRate(item.gstRate, defaultGstRate);
+        const itemTaxable = itemGstRate > 0 ? productAmt / (1 + itemGstRate / 100) : productAmt;
         const itemGst = productAmt - itemTaxable;
         return {
           ...item,
+          gstRate: itemGstRate,
+          hsnCode: String(item.hsnCode || '').trim().toUpperCase(),
           lineTotal: item.displayOnly ? 0 : productAmt,
           taxable: itemTaxable,
           itemGst,
         };
       }),
-      subtotal: calcTaxable,
-      cgst: calcCgst,
-      sgst: calcSgst,
-      totalTax: calcGst,
-      grandTotal: calcGrandTotal,
+      subtotal: billSummary.subtotal,
+      cgst: billSummary.cgst,
+      sgst: billSummary.sgst,
+      igst: billSummary.igst,
+      totalTax: billSummary.totalTax,
+      rateBreakdown: billSummary.rateBreakdown,
+      grandTotal: billSummary.grandTotal,
     };
 
     setPreviewBill(draftBill);
@@ -718,29 +945,47 @@ export default function BillingPOS({
           parent.name === item.packageName
       );
     });
-    const calcSubtotal =
-      Number(sale.subtotal) ||
-      saleItems.reduce((s, i) => s + Number(i.price || 0) * Number(i.qty || 1), 0);
+    const saleSupplyType = sale.supplyType || (Number(sale.igst || 0) > 0 ? 'INTER_STATE' : 'INTRA_STATE');
+    const computedSummary = calculateBillTaxSummary(saleItems, {
+      defaultGstRate,
+      supplyType: saleSupplyType,
+    });
+    const calcSubtotal = Number(sale.subtotal) || computedSummary.subtotal;
     const calcCgst = Number(sale.cgst || 0);
     const calcSgst = Number(sale.sgst || 0);
-    const calcTotalTax = calcCgst + calcSgst;
+    const calcIgst = Number(sale.igst || 0);
+    const calcTotalTax = calcCgst + calcSgst + calcIgst;
     const calcTotal = Number(sale.grandTotal ?? sale.total ?? calcSubtotal + calcTotalTax);
+    const rateBreakdown =
+      Array.isArray(sale.taxBreakdown) && sale.taxBreakdown.length > 0
+        ? sale.taxBreakdown
+        : computedSummary.rateBreakdown;
 
     const formattedBill = {
+      id: sale.id || null,
       invoiceNo: sale.invoiceNo,
-      date: sale.date || new Date(sale.createdAt || Date.now()).toLocaleDateString('en-IN'),
+      jobNo: sale.jobNo || '',
+      documentType: sale.documentType || 'Estimate',
+      date:
+        sale.date ||
+        (sale.createdAt ? new Date(sale.createdAt).toLocaleDateString('en-IN') : ''),
       customerName: sale.customerName || 'Walk-in Customer',
       customerPlace: sale.customerPlace || '',
       customerPhone: sale.customerPhone || 'N/A',
+      customerGstin: sale.customerGstin || '',
+      placeOfSupply: sale.placeOfSupply || formatStateLabel(storeStateCode, storeStateName),
+      supplyType: saleSupplyType,
       items: saleItems.map((i) => {
         const qty = Number(i.qty || 1);
         const price = Number(i.price || 0);
         const productAmt = price * qty;
-        const itemGstRate = Number(i.gstRate ?? 18);
-        const itemTaxable = productAmt / (1 + itemGstRate / 100);
+        const itemGstRate = normalizeGstRate(i.gstRate, defaultGstRate);
+        const itemTaxable = itemGstRate > 0 ? productAmt / (1 + itemGstRate / 100) : productAmt;
         const itemGst = productAmt - itemTaxable;
         return {
           ...i,
+          gstRate: itemGstRate,
+          hsnCode: i.hsnCode || '',
           price,
           qty,
           taxable: itemTaxable,
@@ -751,14 +996,16 @@ export default function BillingPOS({
       subtotal: calcSubtotal,
       cgst: calcCgst,
       sgst: calcSgst,
+      igst: calcIgst,
       totalTax: calcTotalTax,
+      rateBreakdown,
       grandTotal: calcTotal,
       pdfUrl: sale.pdfPath || sale.pdfUrl || '',
     };
 
     setPreviewBill(formattedBill);
     setIsBillConfirmed(true);
-    setWhatsAppStatus('success:Viewing confirmed historical estimate.');
+    setWhatsAppStatus(`success:Viewing confirmed historical ${formattedBill.documentType === 'Sale' ? 'invoice' : 'estimate'}.`);
   };
 
   const handleConfirmPrintAndSend = async () => {
@@ -781,35 +1028,55 @@ export default function BillingPOS({
       return;
     }
 
+    const isEditingExisting = Boolean(editingSale?.id);
     setIsProcessing(true);
     setWhatsAppStatus(
-      sendWhatsAppToggle
-        ? 'sending:Checking WhatsApp link and saving bill...'
-        : 'sending:Archiving full Estimate PDF and recording in database...'
+      isEditingExisting
+        ? 'sending:Updating bill, adjusting inventory stock & regenerating PDF...'
+        : sendWhatsAppToggle
+          ? 'sending:Checking WhatsApp link and saving bill...'
+          : 'sending:Archiving full Estimate PDF and recording in database...'
     );
 
     try {
-      const response = await fetch(`${API_BASE_URL}/api/complete-bill`, {
-        method: 'POST',
+      const endpoint = isEditingExisting
+        ? `${API_BASE_URL}/api/sales/${editingSale.id}`
+        : `${API_BASE_URL}/api/complete-bill`;
+      const method = isEditingExisting ? 'PUT' : 'POST';
+
+      const response = await fetch(endpoint, {
+        method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           invoiceNo: previewBill.invoiceNo,
+          jobNo: previewBill.jobNo || '',
           date: previewBill.date,
           customerName: previewBill.customerName,
           customerPlace: previewBill.customerPlace,
           customerPhone: cleanPhone,
+          customerGstin: previewBill.customerGstin || '',
+          customerStateCode: previewBill.customerStateCode || storeStateCode,
+          placeOfSupply: previewBill.placeOfSupply || '',
+          supplyType: previewBill.supplyType || 'INTRA_STATE',
           documentType: previewBill.documentType,
           items: previewBill.items,
           subtotal: previewBill.subtotal,
           cgst: previewBill.cgst,
           sgst: previewBill.sgst,
+          igst: previewBill.igst || 0,
           total: previewBill.grandTotal,
           sendWhatsApp: sendWhatsAppToggle,
           storeName,
           storeGstin,
+          storeStateCode,
+          storeStateName,
           storeAddress,
           storePhone,
           upiId: storeUpiId,
+          bankName: storeBankName,
+          bankAccountNo: storeBankAccountNo,
+          bankIfsc: storeBankIfsc,
+          invoiceTerms: storeInvoiceTerms,
         }),
       });
 
@@ -828,22 +1095,36 @@ export default function BillingPOS({
 
       const confirmedBill = {
         ...previewBill,
+        id: data.sale?.id || previewBill.id,
         pdfUrl: data.pdfUrl,
         pdfPath: data.pdfUrl,
+        rateBreakdown: data.sale?.taxBreakdown || previewBill.rateBreakdown,
       };
-      onCompleteBill(confirmedBill, data.customers, data.items, data.deductedMaterialIds);
+      onCompleteBill(
+        confirmedBill,
+        data.customers,
+        data.items,
+        data.deductedMaterialIds,
+        isEditingExisting
+      );
       setPreviewBill(confirmedBill);
       setIsBillConfirmed(true);
       setLastBill(confirmedBill);
+      setEditingSale(null);
       setCart([]);
+      setJobNo('');
       setCustomerName('');
       setCustomerPlace('');
       setCustomerPhone('');
+      setCustomerGstin('');
+      setCustomerStateCode(storeStateCode);
+      setSupplyTypeMode('AUTO');
+      setSelectedCustomerId(null);
 
       setWhatsAppStatus('');
       onNotify?.(
-        `Invoice Confirmed (${confirmedBill.invoiceNo})`,
-        `Bill saved for ${confirmedBill.customerName}. Its PDF is uploading to Google Drive in the background. Customer balances and database backups upload daily at 6 PM.`,
+        `${isEditingExisting ? 'Bill Updated' : 'Invoice Confirmed'} (${confirmedBill.invoiceNo})`,
+        `${isEditingExisting ? 'Updated' : 'Saved'} bill for ${confirmedBill.customerName}. Its PDF is uploading to Google Drive in the background.`,
         'sale'
       );
       setShowCompletionModal(true);
@@ -1046,6 +1327,44 @@ export default function BillingPOS({
                   />
                 </div>
               </label>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block font-semibold text-gray-700">
+                  Customer GSTIN <span className="text-gray-400 font-normal">(optional)</span>
+                  <input
+                    maxLength={15}
+                    value={newCustomerForm.gstin}
+                    onChange={(e) => {
+                      const nextGstin = e.target.value.toUpperCase();
+                      const derived = extractStateFromGstin(nextGstin);
+                      setNewCustomerForm({
+                        ...newCustomerForm,
+                        gstin: nextGstin,
+                        stateCode: derived ? derived.code : newCustomerForm.stateCode,
+                      });
+                    }}
+                    placeholder="e.g. 33AABCU9603R1ZM"
+                    className="mt-1 w-full rounded-xl border border-gray-200 px-3 py-2 text-xs uppercase outline-none focus:border-indigo-600"
+                  />
+                </label>
+
+                <label className="block font-semibold text-gray-700">
+                  State (Place of Supply)
+                  <select
+                    value={newCustomerForm.stateCode}
+                    onChange={(e) =>
+                      setNewCustomerForm({ ...newCustomerForm, stateCode: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-xl border border-gray-200 px-2.5 py-2 text-xs bg-white outline-none focus:border-indigo-600"
+                  >
+                    {INDIAN_GST_STATES.map((state) => (
+                      <option key={state.code} value={state.code}>
+                        {state.code} - {state.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
@@ -1104,14 +1423,23 @@ export default function BillingPOS({
                 />
               </label>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-3">
                 <label className="block font-semibold text-gray-700">
                   SKU / Code
                   <input
                     value={newItemForm.sku}
                     onChange={(e) => setNewItemForm({ ...newItemForm, sku: e.target.value })}
-                    placeholder="Auto-generated if empty"
+                    placeholder="Auto if empty"
                     className="mt-1 w-full rounded-xl border border-gray-200 px-3 py-2 text-sm outline-none focus:border-indigo-600"
+                  />
+                </label>
+                <label className="block font-semibold text-gray-700">
+                  HSN / SAC
+                  <input
+                    value={newItemForm.hsnCode}
+                    onChange={(e) => setNewItemForm({ ...newItemForm, hsnCode: e.target.value.toUpperCase() })}
+                    placeholder="e.g. 4911"
+                    className="mt-1 w-full rounded-xl border border-gray-200 px-3 py-2 text-sm uppercase outline-none focus:border-indigo-600"
                   />
                 </label>
                 <label className="block font-semibold text-gray-700">
@@ -1141,7 +1469,7 @@ export default function BillingPOS({
                 </label>
                 <div className="flex justify-between text-[11px] text-indigo-700 font-semibold pt-1">
                   <span>
-                    Included GST ({newItemForm.gstRate}%): ₹{(
+                    Included GST ({newItemForm.gstRate || 0}%): ₹{(
                       (Number(newItemForm.price) || 0) -
                       (Number(newItemForm.price) || 0) / (1 + (Number(newItemForm.gstRate) || 0) / 100)
                     ).toFixed(2)}
@@ -1152,8 +1480,26 @@ export default function BillingPOS({
                 </div>
               </div>
 
-              <label className="block font-semibold text-gray-700">
-                GST Rate (%)
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-gray-700">GST Rate (%)</span>
+                  <div className="flex flex-wrap gap-1">
+                    {COMMON_GST_RATES.map((rate) => (
+                      <button
+                        key={rate}
+                        type="button"
+                        onClick={() => setNewItemForm({ ...newItemForm, gstRate: String(rate) })}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
+                          Number(newItemForm.gstRate) === rate
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                        }`}
+                      >
+                        {rate}%
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <input
                   required
                   type="number"
@@ -1162,9 +1508,9 @@ export default function BillingPOS({
                   step="0.01"
                   value={newItemForm.gstRate}
                   onChange={(e) => setNewItemForm({ ...newItemForm, gstRate: e.target.value })}
-                  className="mt-1 w-full rounded-xl border border-gray-200 px-3 py-2 text-sm outline-none focus:border-indigo-600"
+                  className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm outline-none focus:border-indigo-600"
                 />
-              </label>
+              </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <label className="block font-semibold text-gray-700">
@@ -1228,7 +1574,7 @@ export default function BillingPOS({
               <input
                 value={historySearch}
                 onChange={(e) => setHistorySearch(e.target.value)}
-                placeholder="Search Estimate No, Customer, Place..."
+                placeholder="Search Estimate No, Job No, Customer, Place..."
                 className="bg-transparent text-sm outline-none w-full text-gray-800"
               />
             </div>
@@ -1259,7 +1605,14 @@ export default function BillingPOS({
 
                   return (
                     <tr key={sale.id || sale.invoiceNo} className="hover:bg-gray-50/70">
-                      <td className="p-4 font-bold text-indigo-600">#{sale.invoiceNo}</td>
+                      <td className="p-4">
+                        <span className="font-bold text-indigo-600">#{sale.invoiceNo}</span>
+                        {sale.jobNo ? (
+                          <span className="mt-1 block text-[11px] font-semibold text-gray-600">
+                            Job #{sale.jobNo}
+                          </span>
+                        ) : null}
+                      </td>
                       <td className="p-4 text-gray-600 text-xs">{sale.date}</td>
                       <td className="p-4">
                         <p className="font-semibold text-gray-900">
@@ -1290,6 +1643,13 @@ export default function BillingPOS({
                             className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold cursor-pointer"
                           >
                             <Eye size={13} /> View / Print
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startEditingSale(sale)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 text-xs font-semibold cursor-pointer"
+                          >
+                            <Edit3 size={13} /> Edit
                           </button>
                           {pdfLink && (
                             <a
@@ -1337,15 +1697,49 @@ export default function BillingPOS({
         ) : (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 print:hidden">
           <div className="lg:col-span-2 space-y-6">
+            {editingSale && (
+              <div className="rounded-2xl border border-amber-300 bg-amber-50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-xs text-amber-900">
+                  <Edit3 size={16} className="text-amber-700 shrink-0" />
+                  <span>
+                    <strong>Editing Existing Bill #{editingSale.invoiceNo}</strong> — saving will update this same invoice, adjust inventory stock automatically, and prevent double billing.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={cancelEditingSale}
+                  className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer"
+                >
+                  Cancel Edit
+                </button>
+              </div>
+            )}
             {/* Current Bill Items Table with Exact Requested Columns */}
             <section className="bg-white rounded-2xl border border-gray-100 shadow-[0_2px_12px_rgba(0,0,0,0.04)] overflow-hidden">
-              <div className="p-6 border-b border-gray-100 flex justify-between items-center">
+              <div className="p-6 border-b border-gray-100 flex flex-wrap justify-between items-center gap-3">
                 <h3 className="text-base font-semibold text-gray-900 flex items-center gap-2">
                   <Receipt size={18} className="text-indigo-600" /> Current Bill Items
                 </h3>
-                <span className="text-xs text-gray-400 font-medium">
-                  {cart.length} unique items
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {cart.length > 0 && (
+                    <div className="flex items-center gap-1 rounded-xl bg-gray-50 border border-gray-200 px-2.5 py-1">
+                      <span className="text-[11px] font-medium text-gray-500 mr-1">Set all GST:</span>
+                      {COMMON_GST_RATES.map((rate) => (
+                        <button
+                          key={rate}
+                          type="button"
+                          onClick={() => applyGstRateToCart(rate)}
+                          className="rounded px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                        >
+                          {rate}%
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <span className="text-xs text-gray-400 font-medium">
+                    {cart.length} unique items
+                  </span>
+                </div>
               </div>
 
               <div className="overflow-x-auto">
@@ -1355,20 +1749,28 @@ export default function BillingPOS({
                       <th className="p-3.5">Name of the product</th>
                       <th className="p-3.5 text-center">Qty</th>
                       <th className="p-3.5 text-right">Price (Incl. GST)</th>
-                      <th className="p-3.5 text-right">SGST</th>
-                      <th className="p-3.5 text-right">CGST</th>
+                      <th className="p-3.5 text-center">GST %</th>
+                      {activeSupplyType === 'INTER_STATE' ? (
+                        <th className="p-3.5 text-right">IGST</th>
+                      ) : (
+                        <>
+                          <th className="p-3.5 text-right">SGST</th>
+                          <th className="p-3.5 text-right">CGST</th>
+                        </>
+                      )}
                       <th className="p-3.5 text-right">Final Amount</th>
                       <th className="p-3.5 text-right">Remove</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 text-sm">
                     {cart.map((item) => {
-                      const maxStock = items.find((i) => i.id === item.id)?.stock || item.stock;
+                      const maxStock = getEffectiveMaxStock(item);
                       const hasLinkedItems = item.linkedMaterials?.length > 0;
                       const numericQty = Number(item.qty) || 0;
                       const amountPlusGst = (Number(item.price) || 0) * numericQty;
-                      const itemGstRate = Number(item.gstRate ?? 18);
-                      const taxableAmount = amountPlusGst / (1 + itemGstRate / 100);
+                      const itemGstRate = normalizeGstRate(item.gstRate, defaultGstRate);
+                      const taxableAmount =
+                        itemGstRate > 0 ? amountPlusGst / (1 + itemGstRate / 100) : amountPlusGst;
                       const gstAmount = amountPlusGst - taxableAmount;
                       const cgstAmount = gstAmount / 2;
                       const sgstAmount = gstAmount / 2;
@@ -1378,7 +1780,9 @@ export default function BillingPOS({
                           <td className="p-3.5">
                             <p className="font-medium text-gray-900">{item.name}</p>
                             <p className="text-xs text-gray-400">
-                              Rate incl. GST: ₹{Number(item.price).toFixed(2)}{hasLinkedItems ? ' • Linked stock checked at checkout' : ` • Max: ${maxStock}`}
+                              Rate incl. GST: ₹{Number(item.price).toFixed(2)}
+                              {item.hsnCode ? ` • HSN ${item.hsnCode}` : ''}
+                              {hasLinkedItems ? ' • Linked stock checked at checkout' : ` • Max: ${maxStock}`}
                             </p>
                           </td>
                           <td className="p-3.5">
@@ -1420,12 +1824,32 @@ export default function BillingPOS({
                               aria-label={`Price for ${item.name}`}
                             />
                           </td>
-                          <td className="p-3.5 text-right font-medium text-indigo-700">
-                            ₹{sgstAmount.toFixed(2)}
+                          <td className="p-3.5 text-center">
+                            <input
+                              type="number"
+                              min="0"
+                              max="100"
+                              step="0.01"
+                              value={itemGstRate}
+                              onChange={(e) => setItemGstRate(item.id, e.target.value)}
+                              className="w-16 rounded-lg border border-gray-300 px-1.5 py-1 text-center text-xs font-semibold text-indigo-700 outline-none focus:border-indigo-600"
+                              aria-label={`GST rate for ${item.name}`}
+                            />
                           </td>
-                          <td className="p-3.5 text-right font-medium text-indigo-700">
-                            ₹{cgstAmount.toFixed(2)}
-                          </td>
+                          {activeSupplyType === 'INTER_STATE' ? (
+                            <td className="p-3.5 text-right font-medium text-indigo-700">
+                              ₹{gstAmount.toFixed(2)}
+                            </td>
+                          ) : (
+                            <>
+                              <td className="p-3.5 text-right font-medium text-indigo-700">
+                                ₹{sgstAmount.toFixed(2)}
+                              </td>
+                              <td className="p-3.5 text-right font-medium text-indigo-700">
+                                ₹{cgstAmount.toFixed(2)}
+                              </td>
+                            </>
+                          )}
                           <td className="p-3.5 text-right font-bold text-gray-900">
                             ₹{amountPlusGst.toFixed(2)}
                           </td>
@@ -1483,7 +1907,8 @@ export default function BillingPOS({
                     const inCart = Number(cart.find((c) => c.id === item.id)?.qty) || 0;
                     const hasLinkedItems = item.linkedMaterials?.length > 0;
                     const stockTracked = item.stockTracked !== false && item.stockTracked !== 0;
-                    const remaining = item.stock - inCart;
+                    const effectiveStock = getEffectiveMaxStock(item);
+                    const remaining = effectiveStock - inCart;
                     const isOut = stockTracked && !hasLinkedItems && remaining <= 0;
                     const finalAmt = Number(item.price) || 0;
                     const itemGstRate = Number(item.gstRate ?? 18);
@@ -1511,7 +1936,7 @@ export default function BillingPOS({
                             </span>
                           </div>
                           <p className="text-[11px] text-gray-500 mt-0.5">
-                            Includes GST (₹{includedGst.toFixed(2)})
+                            Includes {itemGstRate}% GST (₹{includedGst.toFixed(2)})
                           </p>
                         </div>
                         <div className="mt-3 flex items-center justify-between text-xs">
@@ -1558,7 +1983,7 @@ export default function BillingPOS({
                   setValidationMessage('Please enter the customer name before proceeding.');
                   return;
                 }
-                if (!selectedCustomerId) {
+                if (!editingSale && !selectedCustomerId) {
                   setValidationMessage('Please select or save the customer details before proceeding.');
                   return;
                 }
@@ -1579,6 +2004,57 @@ export default function BillingPOS({
               </div>
 
               <div className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500">
+                    Job No
+                    <div className="mt-1.5 flex items-center rounded-xl border border-gray-200 px-3 py-2 focus-within:border-indigo-600">
+                      <Hash size={15} className="text-gray-400 mr-2 shrink-0" />
+                      <input
+                        type="text"
+                        value={jobNo}
+                        onChange={(e) => setJobNo(e.target.value)}
+                        placeholder="Enter job no (e.g. 1042)"
+                        className="w-full text-sm outline-none bg-transparent text-gray-800 font-normal"
+                      />
+                      {jobNo.trim() && (
+                        <span
+                          className={`ml-2 px-2 py-0.5 rounded-md text-[11px] font-semibold shrink-0 ${
+                            matchingJobBills.length > 0
+                              ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                              : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          }`}
+                        >
+                          {matchingJobBills.length > 0 ? 'Billed' : 'Unbilled'}
+                        </span>
+                      )}
+                    </div>
+                  </label>
+                  {matchingJobBills.length > 0 && (
+                    <div className="mt-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800 flex items-center justify-between gap-2">
+                      <span>
+                        Bill already generated for Job <strong>#{jobNo.trim()}</strong>:{' '}
+                        <strong>#{matchingJobBills[0].invoiceNo}</strong>
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenHistoryBill(matchingJobBills[0])}
+                          className="font-bold underline text-amber-900 cursor-pointer"
+                        >
+                          View
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => startEditingSale(matchingJobBills[0])}
+                          className="font-bold underline text-indigo-700 cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="relative" ref={customerDropdownRef}>
                   <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500">
                     Customer / Studio Name
@@ -1702,6 +2178,55 @@ export default function BillingPOS({
                   </label>
                 </div>
 
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500">
+                    Customer GSTIN
+                    <input
+                      type="text"
+                      maxLength={15}
+                      value={customerGstin}
+                      onChange={(e) => {
+                        const nextGstin = e.target.value.toUpperCase();
+                        setCustomerGstin(nextGstin);
+                        const derived = extractStateFromGstin(nextGstin);
+                        if (derived) setCustomerStateCode(derived.code);
+                      }}
+                      placeholder="Optional (B2B)"
+                      className="mt-1.5 w-full rounded-xl border border-gray-200 px-3 py-2 text-xs uppercase outline-none text-gray-800"
+                    />
+                  </label>
+
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500">
+                    Place of Supply
+                    <select
+                      value={customerStateCode}
+                      onChange={(e) => setCustomerStateCode(e.target.value)}
+                      className="mt-1.5 w-full rounded-xl border border-gray-200 px-2.5 py-2 text-xs bg-white outline-none text-gray-800"
+                    >
+                      {INDIAN_GST_STATES.map((state) => (
+                        <option key={state.code} value={state.code}>
+                          {state.code} - {state.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-gray-200 bg-gray-50/70 px-3 py-2">
+                  <span className="text-[11px] font-semibold uppercase text-gray-500">Tax Type</span>
+                  <select
+                    value={supplyTypeMode}
+                    onChange={(e) => setSupplyTypeMode(e.target.value)}
+                    className="rounded-lg border border-gray-200 bg-white px-2 py-1 text-xs font-semibold text-gray-700 outline-none"
+                  >
+                    <option value="AUTO">
+                      Auto ({activeSupplyType === 'INTER_STATE' ? 'Inter-State IGST' : 'Intra-State CGST+SGST'})
+                    </option>
+                    <option value="INTRA_STATE">Intra-State (CGST + SGST)</option>
+                    <option value="INTER_STATE">Inter-State (IGST)</option>
+                  </select>
+                </div>
+
                 <label className="flex items-center gap-2.5 pt-1 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -1715,22 +2240,31 @@ export default function BillingPOS({
                 </label>
               </div>
 
-              {/* Exact Requested 4-Row Amounts Box */}
+              {/* Exact Requested Amounts Box */}
               <div className="bg-[#f8f9fa] rounded-xl p-4 space-y-2.5 text-sm border border-gray-200">
                 <div className="flex justify-between text-gray-700">
                   <span>Taxable amount of the items =</span>
                   <span className="font-semibold text-gray-900">
-                    ₹{totalAmountOfItems.toFixed(2)}
+                    ₹{totalTaxableItems.toFixed(2)}
                   </span>
                 </div>
-                <div className="flex justify-between text-indigo-700 text-xs font-medium">
-                  <span>Total CGST of the bill =</span>
-                  <span>₹{totalCgst.toFixed(2)}</span>
-                </div>
-                <div className="flex justify-between text-indigo-700 text-xs font-medium">
-                  <span>Total SGST of the bill =</span>
-                  <span>₹{totalSgst.toFixed(2)}</span>
-                </div>
+                {activeSupplyType === 'INTER_STATE' ? (
+                  <div className="flex justify-between text-indigo-700 text-xs font-medium">
+                    <span>Total IGST of the bill =</span>
+                    <span>₹{totalIgst.toFixed(2)}</span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex justify-between text-indigo-700 text-xs font-medium">
+                      <span>Total CGST of the bill =</span>
+                      <span>₹{totalCgst.toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between text-indigo-700 text-xs font-medium">
+                      <span>Total SGST of the bill =</span>
+                      <span>₹{totalSgst.toFixed(2)}</span>
+                    </div>
+                  </>
+                )}
                 <div className="border-t border-gray-300 pt-2.5 flex justify-between text-base font-bold text-gray-900">
                   <span>Final amount (GST included) </span>
                   <span className="text-indigo-600">₹{totalAmountPlusGst.toFixed(2)}</span>
@@ -1743,7 +2277,9 @@ export default function BillingPOS({
                 className="w-full flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 text-white py-3 px-4 text-sm font-semibold transition-colors shadow-sm cursor-pointer"
               >
                 <Eye size={18} />
-                Choose Sale Bill or Estimate
+                {editingSale
+                  ? `Review & Update Bill #${editingSale.invoiceNo}`
+                  : 'Choose Sale Bill or Estimate'}
               </button>
             </form>
 
@@ -1980,7 +2516,7 @@ export default function BillingPOS({
                 </div>
                 <div className="text-center pt-2">
                   <h1 className="text-lg font-bold tracking-wide">
-                    {previewBill.documentType === 'Sale' ? 'Invoice' : 'Estimate Invoice'}
+                    {previewBill.documentType === 'Sale' ? 'Tax Invoice' : 'Estimate Invoice'}
                   </h1>
                 </div>
                 <div className="text-right space-y-0.5">
@@ -1988,7 +2524,7 @@ export default function BillingPOS({
                   <p className="text-[11px] text-gray-600 leading-tight">{storeAddress}</p>
                   <p className="text-[11px] font-semibold text-gray-800">Phone no: {storePhone}</p>
                   <p className="text-[11px] font-semibold text-gray-800">
-                    GSTIN: {storeGstin}, State: 33-Tamil Nadu
+                    GSTIN: {storeGstin}, State: {formatStateLabel(storeStateCode, storeStateName)}
                   </p>
                 </div>
               </div>
@@ -2006,6 +2542,9 @@ export default function BillingPOS({
                     {previewBill.customerPhone !== 'N/A' && (
                       <p className="text-gray-700">+91 {previewBill.customerPhone}</p>
                     )}
+                    {previewBill.customerGstin && (
+                      <p className="text-gray-800 font-semibold">GSTIN: {previewBill.customerGstin}</p>
+                    )}
                   </div>
                 </div>
                 <div>
@@ -2020,6 +2559,11 @@ export default function BillingPOS({
                     <p>
                       Date : <strong>{previewBill.date}</strong>
                     </p>
+                    {previewBill.placeOfSupply && (
+                      <p>
+                        Place of Supply : <strong>{previewBill.placeOfSupply}</strong>
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2029,11 +2573,15 @@ export default function BillingPOS({
                   <tr className="bg-gray-500 text-white font-bold print:bg-gray-200 print:text-black">
                     <th className="border border-black p-1.5 w-8 text-left">SL NO</th>
                     <th className="border border-black p-1.5 text-left">Name of the product</th>
-                    <th className="border border-black p-1.5 w-16 text-center">Qty</th>
-                    <th className="border border-black p-1.5 w-32 text-right">
+                    <th className="border border-black p-1.5 w-20 text-center">HSN</th>
+                    <th className="border border-black p-1.5 w-14 text-center">Qty</th>
+                    <th className="border border-black p-1.5 w-28 text-right">
                       {previewBill.documentType === 'Sale' ? 'Price (Incl. GST)' : 'Price'}
                     </th>
-                    <th className="border border-black p-1.5 w-32 text-right">Final Amount</th>
+                    {previewBill.documentType === 'Sale' && (
+                      <th className="border border-black p-1.5 w-16 text-center">GST %</th>
+                    )}
+                    <th className="border border-black p-1.5 w-28 text-right">Final Amount</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2051,12 +2599,20 @@ export default function BillingPOS({
                         <td className="border-x border-b border-gray-300 p-1.5 font-bold">
                           {item.name}
                         </td>
+                        <td className="border-x border-b border-gray-300 p-1.5 text-center">
+                          {item.hsnCode || '-'}
+                        </td>
                         <td className="border-x border-b border-gray-300 p-1.5 text-center font-bold">
                           {qty}
                         </td>
                         <td className="border-x border-b border-gray-300 p-1.5 text-right font-bold">
                           ₹ {unitPrice.toFixed(2)}
                         </td>
+                        {previewBill.documentType === 'Sale' && (
+                          <td className="border-x border-b border-gray-300 p-1.5 text-center">
+                            {item.displayOnly ? '-' : `${normalizeGstRate(item.gstRate, defaultGstRate)}%`}
+                          </td>
+                        )}
                         <td className="border-x border-b border-gray-300 p-1.5 text-right font-bold">
                           {item.displayOnly ? 'Included' : `₹ ${totalWithGst.toFixed(2)}`}
                         </td>
@@ -2066,12 +2622,16 @@ export default function BillingPOS({
                   <tr className="font-bold border-t border-black bg-gray-50">
                     <td className="border border-black p-1.5"></td>
                     <td className="border border-black p-1.5">Total</td>
+                    <td className="border border-black p-1.5"></td>
                     <td className="border border-black p-1.5 text-center">
                       {previewBill.items
                         .filter((i) => !i.displayOnly)
                         .reduce((s, i) => s + Number(i.qty || 0), 0)}
                     </td>
                     <td className="border border-black p-1.5 text-right">-</td>
+                    {previewBill.documentType === 'Sale' && (
+                      <td className="border border-black p-1.5"></td>
+                    )}
                     <td className="border border-black p-1.5 text-right">
                       ₹ {Number(previewBill.grandTotal).toFixed(2)}
                     </td>
@@ -2086,17 +2646,33 @@ export default function BillingPOS({
                       Tax Details
                     </div>
                     <div className="divide-y divide-black">
-                      <div className="flex justify-between px-2.5 py-1.5 text-indigo-900 font-bold">
-                        <span>CGST (9%) =</span>
-                        <span>₹ {Number(previewBill.cgst).toFixed(2)}</span>
-                      </div>
-                      <div className="flex justify-between px-2.5 py-1.5 text-indigo-900 font-bold">
-                        <span>SGST (9%) =</span>
-                        <span>₹ {Number(previewBill.sgst).toFixed(2)}</span>
-                      </div>
-                      <div className="flex justify-between px-2.5 py-1.5 font-bold text-indigo-900">
-                        <span>GST (18%) =</span>
-                        <span>₹ {(Number(previewBill.cgst) + Number(previewBill.sgst)).toFixed(2)}</span>
+                      {formatTaxSlabLines(previewBill.rateBreakdown, previewBill.supplyType).map(
+                        (line, idx) => (
+                          <div
+                            key={`${line.label}-${idx}`}
+                            className="flex justify-between px-2.5 py-1.5 text-indigo-900 font-bold"
+                          >
+                            <span>{line.label} =</span>
+                            <span>₹ {Number(line.amount).toFixed(2)}</span>
+                          </div>
+                        )
+                      )}
+                      <div className="flex justify-between px-2.5 py-1.5 font-bold text-indigo-900 bg-gray-50">
+                        <span>
+                          Total GST
+                          {previewBill.rateBreakdown?.length === 1
+                            ? ` (${previewBill.rateBreakdown[0].rate}%)`
+                            : ''}{' '}
+                          =
+                        </span>
+                        <span>
+                          ₹{' '}
+                          {(
+                            Number(previewBill.cgst || 0) +
+                            Number(previewBill.sgst || 0) +
+                            Number(previewBill.igst || 0)
+                          ).toFixed(2)}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -2143,9 +2719,9 @@ export default function BillingPOS({
                       </div>
                     )}
                     <div className="text-[10px] font-bold space-y-0.5 leading-snug">
-                      <p>Name : ICICI BANK LIMITED, TIRUNELVELI JUNCTION</p>
-                      <p>Account No. : 613505500805</p>
-                      <p>IFSC code : ICIC0006135</p>
+                      <p>Name : {storeBankName}</p>
+                      <p>Account No. : {storeBankAccountNo}</p>
+                      <p>IFSC code : {storeBankIfsc}</p>
                       <p>Account holder&apos;s name : {storeName}</p>
                     </div>
                   </div>
@@ -2155,10 +2731,14 @@ export default function BillingPOS({
                   <div className="bg-gray-500 text-white px-2.5 py-1 font-bold border-b border-black print:bg-gray-200 print:text-black">
                     Terms and Conditions
                   </div>
-                  <ol className="p-2.5 pl-7 text-[9px] font-bold list-decimal space-y-1 leading-tight">
-                    <li>Prices include applicable GST unless stated otherwise.</li>
-                    <li>Verify product details, quantity, spelling, photographs, and layout before approval/printing.</li>
-                    <li>Confirmed orders are non-refundable once production begins; any balance is payable before delivery.</li>
+                  <ol className="p-2.5 pl-6 text-[9px] font-bold list-decimal space-y-1 leading-tight">
+                    {storeInvoiceTerms
+                      .split(/\r?\n/)
+                      .map((line) => line.replace(/^\d+\.\s*/, '').trim())
+                      .filter(Boolean)
+                      .map((term, idx) => (
+                        <li key={idx}>{term}</li>
+                      ))}
                   </ol>
                 </div>
 
@@ -2167,6 +2747,9 @@ export default function BillingPOS({
                   <img
                     src="/signature1.png"
                     alt="Authorized signature"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
                     className="mx-auto h-[42px] w-full max-w-[150px] object-cover object-center"
                   />
                   <p className="font-bold text-[11px]">Authorized Signatory</p>
@@ -2175,14 +2758,25 @@ export default function BillingPOS({
             </div>
 
             <div className="px-6 py-4 bg-gray-50 border-t border-gray-200 flex flex-wrap items-center justify-between gap-3 print:hidden">
-              <button
-                type="button"
-                disabled={isProcessing}
-                onClick={() => setPreviewBill(null)}
-                className="px-4 py-2.5 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-100 cursor-pointer"
-              >
-                {isBillConfirmed ? 'Close Window' : '← Back & Edit Bill'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => setPreviewBill(null)}
+                  className="px-4 py-2.5 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-100 cursor-pointer"
+                >
+                  {isBillConfirmed ? 'Close Window' : '← Back & Edit Bill'}
+                </button>
+                {isBillConfirmed && (
+                  <button
+                    type="button"
+                    onClick={() => startEditingSale(previewBill)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800 cursor-pointer"
+                  >
+                    <Edit3 size={14} /> Edit This Bill
+                  </button>
+                )}
+              </div>
 
               {!isBillConfirmed && sendWhatsAppToggle && !waState.connected && (
                 <p className="text-xs font-medium text-amber-700">
@@ -2208,12 +2802,16 @@ export default function BillingPOS({
               >
                 <Printer size={16} />
                 {isProcessing
-                  ? 'Processing (Validating & Sending)...'
+                  ? 'Processing (Validating & Saving)...'
                   : isBillConfirmed
                     ? 'Re-Print Confirmed Estimate'
-                    : sendWhatsAppToggle
-                      ? 'Confirm, Send WhatsApp PDF & Print'
-                      : 'Confirm, Archive PDF & Print'}
+                    : editingSale
+                      ? sendWhatsAppToggle
+                        ? 'Save Bill Changes, Send WhatsApp & Print'
+                        : 'Save Bill Changes, Archive PDF & Print'
+                      : sendWhatsAppToggle
+                        ? 'Confirm, Send WhatsApp PDF & Print'
+                        : 'Confirm, Archive PDF & Print'}
               </button>
             </div>
           </div>

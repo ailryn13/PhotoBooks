@@ -139,6 +139,32 @@ if (isScheduledDriveExport) {
     }
   });
 
+  let quitBackupCompleted = false;
+  let quitBackupInFlight = false;
+
+  app.on('before-quit', async (event) => {
+    if (quitBackupCompleted) return;
+    event.preventDefault();
+    if (quitBackupInFlight) return;
+    quitBackupInFlight = true;
+
+    try {
+      const port = Number(process.env.PORT) || 5000;
+      await fetch(`http://127.0.0.1:${port}/api/backup-now`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trigger: 'close' }),
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch (error) {
+      logSchedulerEvent(`Close-time Google Drive backup skipped: ${error.message}`);
+    } finally {
+      quitBackupCompleted = true;
+      quitBackupInFlight = false;
+      app.quit();
+    }
+  });
+
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });

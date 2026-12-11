@@ -11,6 +11,9 @@ import {
   Boxes,
   FileText,
   PackageOpen,
+  FileSpreadsheet,
+  History,
+  Users,
 } from 'lucide-react';
 
 const MIN_TAB_WIDTH = 120;
@@ -52,6 +55,8 @@ export default function BrowserTabs({ tabs, activeTab, setActiveTab, closeTab })
         return <LayoutDashboard size={17} />;
       case 'TodaySales':
         return <Calendar size={17} />;
+      case 'GstReports':
+        return <FileSpreadsheet size={17} />;
       case 'Inventory':
       case 'InventoryOverview':
         return <Boxes size={17} />;
@@ -61,8 +66,12 @@ export default function BrowserTabs({ tabs, activeTab, setActiveTab, closeTab })
         return <PackageOpen size={17} />;
       case 'GSTInvoices':
         return <FileText size={17} />;
+      case 'BillingHistory':
+        return <History size={17} />;
       case 'PendingActions':
-        return <ClockAlert   size={17} />;
+        return <ClockAlert size={17} />;
+      case 'CustomerBalances':
+        return <Users size={17} />;
       default:
         return <Boxes size={17} />;
     }

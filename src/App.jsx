@@ -8,6 +8,7 @@ import Dashboard from './components/Dashboard';
 import Inventory from './components/Inventory';
 import BillingPOS from './components/BillingPOS';
 import TodaySales from './components/TodaySales';
+import GstReports from './components/GstReports';
 import PendingActions from './components/PendingActions';
 import SearchModal from './components/SearchModal';
 
@@ -18,9 +19,17 @@ const defaultBusinessInfo = {
   phone: '8754540404',
   supportPhone: '8754540404',
   gstin: '33ABEFP8960D1Z7',
+  stateCode: '33',
+  stateName: 'Tamil Nadu',
   address: '10/1.11/1 Parasakthi building upstairs Madrai road, Tirunelveli junction Tirunelveli',
   upiId: 'eazypay.ntb1100092027@icici',
   terminalId: 'POS-MAIN-01',
+  defaultGstRate: 18,
+  bankName: 'ICICI BANK LIMITED, TIRUNELVELI JUNCTION',
+  bankAccountNo: '613505500805',
+  bankIfsc: 'ICIC0006135',
+  invoiceTerms:
+    '1. Prices include applicable GST unless stated otherwise.\n2. Verify product details, quantity, spelling, photographs, and layout before approval/printing.\n3. Confirmed orders are non-refundable once production begins; any balance is payable before delivery.',
 };
 
 const tracksStock = (item) => item.stockTracked !== false && item.stockTracked !== 0;
@@ -91,6 +100,8 @@ export default function App() {
   const [itemsLoaded, setItemsLoaded] = useState(false);
   const [sales, setSales] = useState([]);
   const [customers, setCustomers] = useState([]);
+  const [backupStatus, setBackupStatus] = useState(null);
+  const [isBackingUp, setIsBackingUp] = useState(false);
 
   const [notificationState, setNotificationState] = useState(() => {
     try {
@@ -210,8 +221,90 @@ export default function App() {
       })
       .catch((err) => console.error('Failed to load customers:', err));
 
-    Promise.allSettled([fetchItems, fetchSales, fetchCustomers]);
+    const fetchSettings = fetch(`${API_BASE_URL}/api/settings`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && typeof data === 'object' && data.businessName) {
+          setBusinessInfo((current) => ({ ...current, ...data }));
+        }
+      })
+      .catch((err) => console.error('Failed to load settings:', err));
+
+    const fetchBackupStatus = fetch(`${API_BASE_URL}/api/backup-status`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && typeof data === 'object') setBackupStatus(data);
+      })
+      .catch((err) => console.error('Failed to load backup status:', err));
+
+    Promise.allSettled([fetchItems, fetchSales, fetchCustomers, fetchSettings, fetchBackupStatus]);
+
+    const statusTimer = window.setInterval(() => {
+      fetch(`${API_BASE_URL}/api/backup-status`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && typeof data === 'object') setBackupStatus(data);
+        })
+        .catch(() => {});
+    }, 60000);
+    return () => window.clearInterval(statusTimer);
   }, []);
+
+  const refreshBackupStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/backup-status`);
+      if (res.ok) {
+        const data = await res.json();
+        setBackupStatus(data);
+      }
+    } catch {}
+  };
+
+  const handleBackupNow = async () => {
+    if (isBackingUp) return;
+    setIsBackingUp(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/backup-now`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trigger: 'manual' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data.backupStatus) setBackupStatus(data.backupStatus);
+      if (Array.isArray(data.sales)) setSales(data.sales);
+      if (!res.ok || !data.success) {
+        notify(
+          'Google Drive Backup Failed',
+          data.error || 'Could not upload backup. Check internet connection.',
+          'warning'
+        );
+        return;
+      }
+      notify(
+        'Google Drive Backup Complete',
+        'Database, customer balances, and any pending bill PDFs are safely backed up.',
+        'sale'
+      );
+    } catch (err) {
+      notify('Google Drive Backup Failed', err.message || 'Network error.', 'warning');
+    } finally {
+      setIsBackingUp(false);
+    }
+  };
+
+  const saveBusinessInfo = async (nextProfile) => {
+    const res = await fetch(`${API_BASE_URL}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nextProfile),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to save business & GST settings.');
+    }
+    setBusinessInfo(data.settings);
+    return data.settings;
+  };
 
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -271,7 +364,13 @@ export default function App() {
     });
   };
 
-  const handleCompleteBill = (billRecord, updatedCustomers, updatedInventory, deductedMaterialIds = []) => {
+  const handleCompleteBill = (
+    billRecord,
+    updatedCustomers,
+    updatedInventory,
+    deductedMaterialIds = [],
+    isUpdate = false
+  ) => {
     const authoritativeItems = Array.isArray(updatedInventory) ? updatedInventory : items;
     const deductedIds = new Set(deductedMaterialIds);
     const newAlerts = authoritativeItems.flatMap((item) => {
@@ -287,18 +386,38 @@ export default function App() {
           ]
         : [];
     });
-    setSales((currentSales) => [billRecord, ...currentSales]);
+    setSales((currentSales) => {
+      if (isUpdate) {
+        const exists = currentSales.some(
+          (sale) =>
+            (billRecord.id && sale.id === billRecord.id) ||
+            sale.invoiceNo === billRecord.invoiceNo
+        );
+        return exists
+          ? currentSales.map((sale) =>
+              (billRecord.id && sale.id === billRecord.id) ||
+              sale.invoiceNo === billRecord.invoiceNo
+                ? billRecord
+                : sale
+            )
+          : [billRecord, ...currentSales];
+      }
+      return [billRecord, ...currentSales];
+    });
     if (Array.isArray(updatedInventory)) setItems(updatedInventory);
     if (Array.isArray(updatedCustomers)) setCustomers(updatedCustomers);
 
     notify(
-      `Invoice Confirmed (${billRecord.invoiceNo})`,
-      `Billed ₹${billRecord.grandTotal.toFixed(2)} to ${billRecord.customerName}.`,
+      `${isUpdate ? 'Bill Updated' : 'Invoice Confirmed'} (${billRecord.invoiceNo})`,
+      `${isUpdate ? 'Updated bill' : 'Billed'} ₹${billRecord.grandTotal.toFixed(2)} for ${billRecord.customerName}.`,
       'sale'
     );
     newAlerts.forEach((alert) =>
       notify(alert.title, alert.message, alert.type, alert.id)
     );
+    window.setTimeout(() => {
+      void refreshBackupStatus();
+    }, 2500);
   };
 
   // In src/App.jsx, add this handler right below handleCompleteBill:
@@ -378,6 +497,10 @@ const handlePayCustomerBalance = async (customerId, amountPaid) => {
               sales={sales}
               businessInfo={businessInfo}
               setBusinessInfo={setBusinessInfo}
+              onSaveBusinessInfo={saveBusinessInfo}
+              backupStatus={backupStatus}
+              isBackingUp={isBackingUp}
+              onBackupNow={handleBackupNow}
             />
           )}
           {['Inventory', 'InventoryOverview', 'InventoryManagement', 'StockManagement'].includes(
@@ -386,6 +509,7 @@ const handlePayCustomerBalance = async (customerId, amountPaid) => {
             <Inventory
               items={items}
               setItems={setItems}
+              defaultGstRate={businessInfo.defaultGstRate ?? 18}
               initialTab={
                 activeTab === 'InventoryManagement'
                   ? 'inventory'
@@ -421,7 +545,10 @@ const handlePayCustomerBalance = async (customerId, amountPaid) => {
             onNotify={notify}
           />
         )}
-          {activeTab === 'TodaySales' && <TodaySales sales={sales} />}
+          {activeTab === 'TodaySales' && <TodaySales sales={sales} openPage={openPage} />}
+          {activeTab === 'GstReports' && (
+            <GstReports sales={sales} businessInfo={businessInfo} openPage={openPage} />
+          )}
           
         </div>
       </main>
